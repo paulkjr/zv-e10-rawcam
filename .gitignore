@@ -1,0 +1,17 @@
+# made by build.sh
+RawCam.app/
+shaders_original.metal
+# made by the app while it runs: your own settings, pictures and LUTs
+settings.json
+state.json
+command.json
+command.json.tmp
+camera_settings.bin
+shaders_not_saved.metal
+code_backups/
+looks/
+photos/
+clips/
+luts/
+*.RAW
+.DS_Store
