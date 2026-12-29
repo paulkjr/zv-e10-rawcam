@@ -8,7 +8,7 @@ From the factory, the ZV-E10 cannot do this. Its own USB streaming mode is a sma
 
 I'm a DJ and I stream live. I wanted a better picture from the camera I already have, so I made this for myself. Now it is free for everybody.
 
-> **Read this first.** The plugin changes files on your camera. It is not from Sony and you do it at your own risk. Everything here was tested on **one** ZV-E10 and **one** Mac. See [What you should know](#what-you-should-know).
+> **Read this first.** The plugin changes files on your camera. It is not from Sony and you do it at your own risk. The live part was tested on **one** ZV-E10 and **one** Mac, with a build from just before this release. This exact version was checked with recorded clips, not with the camera yet. See [What you should know](#what-you-should-know).
 
 ## What it does
 
