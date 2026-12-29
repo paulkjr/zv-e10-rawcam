@@ -2,7 +2,7 @@
 
 ![RawCam on a Mac: the live RAW picture on the left, the camera settings on the right](docs/rawcam.jpg)
 
-**One USB cable. The RAW picture from the sensor goes live into your Mac, you set the camera and the colors there, and it goes straight into OBS.**
+**One USB cable. The RAW picture from the sensor goes live into your Mac and straight into OBS. The same app is a custom remote control for the camera, and it puts your LUT on the picture in real time.**
 
 From the factory, the ZV-E10 cannot do this. Its own USB streaming mode is a small, compressed webcam picture, and HDMI gives you a picture the camera has already finished. With a free Chinese plugin on the camera ([ZVE10-Plugin](https://github.com/nolan2628/ZVE10-Plugin) by nolan2628) and this app on the Mac, USB becomes a RAW input: 2016 x 1134 pixels, 30 pictures per second.
 
@@ -10,14 +10,33 @@ I'm a DJ and I stream live. I wanted a better picture from the camera I already 
 
 > **Read this first.** The plugin changes files on your camera. It is not from Sony and you do it at your own risk. The live part was tested on **one** ZV-E10 and **one** Mac, with a build from just before this release. This exact version was checked with recorded clips, not with the camera yet. See [What you should know](#what-you-should-know).
 
-## What it does
+## A custom remote control for the camera
+
+RawCam is also my own remote for the ZV-E10, with my own design: one big dial, one big number, five round buttons.
+
+![The dial on four pages: ISO, shutter, f-stop and warmth](docs/remote.jpg)
+
+* **Turn the dial** or press - and +. **ISO, shutter, f-stop and focus** change on the camera itself, over the same USB cable, and the picture keeps running. You don't have to reach for the camera.
+* **The color tells you something.** ISO goes from blue (clean) to red (grainy). Orange on shutter and f-stop means more light. Warmth goes from blue (cool) to orange (warm).
+* **Warmth** is set in the Mac on the RAW picture, not on a finished one.
+* Upright (9:16) or wide (16:9), and you can pull the border to make the picture or the remote bigger.
+
+## Real-time LUT mode
+
+Click a LUT and the live picture changes right away. OBS gets the picture with the LUT already on it, so you need no LUT filter there.
+
+![The made-up test clip four times: no LUT, Warm Film, Neon Teal, Black and White](docs/lut_live.jpg)
+*The made-up test clip: no LUT, then three LUTs, one click each*
+
+* **Every picture gets the LUT, 30 times per second.** My Mac (M1 Pro) needs 2 to 5 milliseconds for the whole picture, LUT included.
+* **A strength slider**, live as well.
+* **Your own `.cube` files** in your own folders, with stars for favorites. For flat LOG looks (S-Log3) and for normal ones (Rec.709).
+
+## What else it does
 
 * **RAW over USB, live.** The Mac develops every picture itself: noise, sharpness, white balance, color. My Mac (M1 Pro) needs 2 to 5 milliseconds for that.
-* **Straight into OBS** as a source, no capture card. Upright (9:16) or wide (16:9).
-* **Camera settings from the Mac:** ISO, shutter, f-stop and focus, over the same cable, while the picture keeps running.
-* **Warmth without a loss.** White balance is set on the RAW picture, not on a finished one.
+* **Straight into OBS** as a source, no capture card.
 * **Tone curve and knobs:** brightness, contrast, highlights, shadows, blacks, color, noise filter, neon glow.
-* **LUTs:** folders, favorites, your own order, a strength slider. For flat LOG looks (S-Log3) and for normal ones (Rec.709).
 * **Looks:** save the whole picture and bring it back with one click.
 * **Change the picture code while it runs.** The whole picture is made in one file, [`shaders.metal`](shaders.metal). Open it in the app, change a line, press Save, and you see it live. A mistake never stops the picture. You can even add your own sliders.
 * **Record** 5-second RAW clips and save photos.
@@ -114,6 +133,7 @@ Press **Edit**, then **Add LUTs**, or put `.cube` files into a folder named `lut
 * **30 pictures per second, 2016 x 1134.** That is a little more than full HD. No 60, no 4K.
 * It is Sony's **compressed** RAW, not the uncompressed kind.
 * The app reads the picture and sets ISO, shutter, f-stop and focus. It writes nothing to the SD card. The plugin sets the camera's movie format to HD 30p for this and puts it back at the next start.
+* **Moving the focus by hand from the Mac** is built in, but not tested with the camera yet.
 * **Heat and battery in a long stream are not tested yet.** Have a second camera or scene ready.
 * macOS has a photo helper (`ptpcamerad`) that grabs every camera. RawCam stops it for a moment to get the camera. It comes back by itself.
 * If the folder is on your Desktop or in Documents, macOS asks if RawCam may read it. The app waits for your answer.
