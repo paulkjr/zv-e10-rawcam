@@ -4,11 +4,26 @@
 
 **One USB cable. The RAW picture from the sensor goes live into your Mac and straight into OBS. The same app is a custom remote control for the camera, and it puts your LUT on the picture in real time.**
 
-From the factory, the ZV-E10 cannot do this. Its own USB streaming mode is a small, compressed webcam picture, and HDMI gives you a picture the camera has already finished. With a free Chinese plugin on the camera ([ZVE10-Plugin](https://github.com/nolan2628/ZVE10-Plugin) by nolan2628) and this app on the Mac, USB becomes a RAW input: 2016 x 1134 pixels, 30 pictures per second.
+From the factory, the ZV-E10 cannot do this. Its own USB streaming mode is a small, compressed webcam picture, and HDMI gives you a picture the camera has already finished. With a free Chinese plugin on the camera ([ZVE10-Plugin](https://github.com/nolan2628/ZVE10-Plugin) by nolan2628) and this app on the Mac, USB becomes a RAW input: 2016 x 1134 pixels, 30 pictures per second. **New in 0.2.0: 60 pictures per second**, with one more change to the plugin.
 
 I'm a DJ and I stream live. I wanted a better picture from the camera I already have, so I made this for myself. Now it is free for everybody.
 
-> **Read this first.** The plugin changes files on your camera. It is not from Sony and you do it at your own risk. The live part was tested on **one** ZV-E10 and **one** Mac, with a build from just before this release. This exact version was checked with recorded clips, not with the camera yet. See [What you should know](#what-you-should-know).
+> **Read this first.** The plugin changes files on your camera. It is not from Sony and you do it at your own risk. It was tested on **one** ZV-E10 (firmware 2.03) and **one** Mac (M1 Pro). See [What you should know](#what-you-should-know).
+
+## New: 60 fps RAW over one USB cable
+
+![The Developer page: RAW at 60 fps, the button 60 without HDMI, and the latency bar](docs/sixty.jpg)
+*Only to show the page: this is a test copy of the app with a pretend camera, so the numbers in it are not measurements*
+
+**The whole picture, 2016 x 1134, 60 times per second. No HDMI cable, no recording, nothing on the SD card.**
+
+* **Measured on my camera, USB cable only:** 10 minutes through the app, 36,263 pictures, 59.94 per second, 0 lost. In a shorter test every picture was checked one by one: 600 pictures, 0 missing, 0 sent twice.
+* **It stays cool:** the camera body went from 34.1 to 34.8 °C in those 10 minutes. The USB cable powers the camera: the battery stayed at 63%.
+* **It is light:** about 16% of one CPU core on my M1 Pro.
+* **Why it was 30 before:** without an HDMI cable, the camera tells its own sensor to run at 30. Plug an HDMI cable in, and it runs at 60, even if nobody looks at the HDMI picture. The changed plugin sends the camera the same message that it sends itself when the cable goes in. When you close the app or pull the USB cable, the camera gets its own setting back.
+* **On and off:** Developer page, **RAW: 60 fps**, and under it the button **60 without HDMI**.
+
+**60 needs a changed plugin on the camera.** With the maker's normal plugin everything else works like before, at 30. The change and how to build it are in [`plugin/`](plugin).
 
 ## A custom remote control for the camera
 
@@ -28,7 +43,7 @@ Click a LUT and the live picture changes right away. OBS gets the picture with t
 ![The made-up test clip four times: no LUT, Warm Film, Neon Teal, Black and White](docs/lut_live.jpg)
 *The made-up test clip: no LUT, then three LUTs, one click each*
 
-* **Every picture gets the LUT, 30 times per second.** My Mac (M1 Pro) needs 2 to 5 milliseconds for the whole picture, LUT included.
+* **Every picture gets the LUT,** 30 or 60 times per second. My Mac (M1 Pro) needs 2 to 5 milliseconds for the whole picture, LUT included.
 * **A strength slider**, live as well.
 * **Your own `.cube` files** in your own folders, with stars for favorites. For flat LOG looks (S-Log3) and for normal ones (Rec.709).
 
@@ -40,6 +55,12 @@ Click a LUT and the live picture changes right away. OBS gets the picture with t
 * **Looks:** save the whole picture and bring it back with one click.
 * **Change the picture code while it runs.** The whole picture is made in one file, [`shaders.metal`](shaders.metal). Open it in the app, change a line, press Save, and you see it live. A mistake never stops the picture. You can even add your own sliders.
 * **Record** 5-second RAW clips and save photos.
+* **Latency bar:** 0 is straight through. A small wait makes the video more even, and the app tells you how much it advises.
+* **Temperature** of the camera and the battery on the picture (needs the changed plugin).
+* **Compressed or Full RAW** at 30 fps. Full is Sony's 16-bit kind and needs 137 MB per second.
+* **Picture modes** like the camera's own profiles, on the RAW picture: S-Log2, S-Log3, HLG, Cine and normal. Cine1 and Cine2 are only close, because Sony does not publish them.
+
+**Try-outs, not finished:** *Wide* (3:2) with *Follow me*, where the picture follows you when you walk, and *click to focus*. Follow me was only tested with recorded clips, and click to focus is switched off.
 
 ![Tone curve and knobs](docs/light.jpg)
 *Tone curve and knobs*
@@ -56,7 +77,7 @@ Click a LUT and the live picture changes right away. OBS gets the picture with t
 | Camera | Sony ZV-E10, the **first** one (`ILCE-ZV-E10`). Not the ZV-E10 II |
 | Firmware | 2.02 or 2.03 (mine: 2.03). Older? Update with Sony's own updater first |
 | SD card | One must be in the camera, or the plugin does not start. RawCam does not record on it |
-| Cable | A real USB 3 cable (5 Gbps). The picture needs about 70 MB per second. Many charging cables are USB 2, and that is too slow |
+| Cable | A real USB 3 cable (5 Gbps). 30 pictures per second need about 70 MB per second, 60 need about 140. Many charging cables are USB 2, and that is too slow |
 | Mac | macOS 26. I use an M1 Pro. Intel Macs are not tested |
 | Programs | [OBS](https://obsproject.com) in the Applications folder, [Homebrew](https://brew.sh) |
 
@@ -80,6 +101,8 @@ Good to know before you start:
 * On firmware 2.03 the backup of the whole camera does not work (the maker's notes say so too). So there is **no full copy** to go back to.
 * **Ways back:** no SD card in the camera = the plugin does not start. An empty file named `ZVP_UNINSTALL` on the card = it removes itself at the next start. The maker's guide explains both.
 * It works when the **C1** button opens the plugin's menu.
+
+**Want 60 fps?** Do the maker's install first and check that 30 works. Then see [`plugin/`](plugin) for the changed plugin.
 
 ### Step 2: build RawCam
 
@@ -119,6 +142,7 @@ python3 tools/make_test_clip.py test.RAW
 1. Add a source: **Syphon Client**.
 2. As its source, pick the line with **RawCam** and **ZV-E10 RAW**.
 3. Don't put a LUT on it in OBS. RawCam has already done the color.
+4. For 60 fps, set OBS to 60 as well (Settings, Video).
 
 If the source stays black after you restart RawCam, open it and pick RawCam again. Closing the RawCam window does **not** stop the picture. Quit (Cmd + Q) stops it and frees the camera.
 
@@ -130,11 +154,13 @@ Press **Edit**, then **Add LUTs**, or put `.cube` files into a folder named `lut
 
 * **HDMI is black** while the camera is in this mode. The camera does that, not the app. So you use USB **or** HDMI.
 * **No sound.** This is only the picture.
-* **30 pictures per second, 2016 x 1134.** That is a little more than full HD. No 60, no 4K.
-* It is Sony's **compressed** RAW, not the uncompressed kind.
-* The app reads the picture and sets ISO, shutter, f-stop and focus. It writes nothing to the SD card. The plugin sets the camera's movie format to HD 30p for this and puts it back at the next start.
+* **2016 x 1134, at 30 or 60.** That is a little more than full HD. No 4K.
+* **60 is always Sony's compressed RAW.** Full RAW, Wide and Follow me work at 30.
+* **Right after a battery pull the camera is on 4K.** RawCam switches it to HD by itself. The first picture can take about 20 seconds.
+* **Never set the 120p movie settings while RAW runs.** My camera most likely crashed from it.
+* The app reads the picture and sets ISO, shutter, f-stop and focus. It writes nothing to the SD card. (One exception, only by script and off by default: `recordFor60=1` is my older way to 60, and it makes the camera record.) The camera's movie format goes to HD 30p for this (that is right for 60 too), and the plugin puts it back at the next start.
 * **Moving the focus by hand from the Mac** is built in, but not tested with the camera yet.
-* **Heat and battery in a long stream are not tested yet.** Have a second camera or scene ready.
+* **A long stream of several hours is not tested yet.** Have a second camera or scene ready.
 * macOS has a photo helper (`ptpcamerad`) that grabs every camera. RawCam stops it for a moment to get the camera. It comes back by itself.
 * If the folder is on your Desktop or in Documents, macOS asks if RawCam may read it. The app waits for your answer.
 
@@ -142,7 +168,7 @@ Press **Edit**, then **Add LUTs**, or put `.cube` files into a folder named `lut
 
 `camera sensor → plugin → USB → RawCam (Metal) → Syphon → OBS`
 
-* USB: the plugin's own commands (`0x9F01` to `0x9F09`) for the picture, Sony's normal PC Remote commands for the settings. All of it is in [`RawCam.mm`](RawCam.mm).
+* USB: the plugin's own commands (`0x9F01` to `0x9F09`) for the picture, `0x9F0A`, `0x9F0E` and `0x9F0F` of the changed plugin for temperature, 60 and the speed, Sony's normal PC Remote commands for the settings. All of it is in [`RawCam.mm`](RawCam.mm).
 * Picture: unpack Sony's RAW, noise filter over time, make colors out of the sensor dots, white balance, S-Gamut3.Cine and S-Log3, your LUT, tone curve, glow. All in 16-bit or 32-bit numbers until the last step.
 * Delay: the camera keeps a line of up to 45 pictures. A normal start can leave you 1.5 seconds behind, so RawCam measures it and restarts the stream until it is at the newest picture.
 * Scripts can control it: [`ctl.py`](ctl.py), for example `python3 ctl.py iso=640 shutter=160`.
@@ -150,7 +176,7 @@ Press **Edit**, then **Add LUTs**, or put `.cube` files into a folder named `lut
 
 ## Credits
 
-* **[nolan2628/ZVE10-Plugin](https://github.com/nolan2628/ZVE10-Plugin)** (GPL-3.0): the plugin that gets RAW out of the camera, and the USB commands this app follows. Without it none of this works. Please give the project a star, and read their [credits](https://github.com/nolan2628/ZVE10-Plugin/blob/main/README.en.md#-acknowledgments) too: it stands on the work of many camera hackers.
+* **[nolan2628/ZVE10-Plugin](https://github.com/nolan2628/ZVE10-Plugin)** (GPL-3.0): the plugin that gets RAW out of the camera, and the USB commands this app follows. The 60 fps change is built on top of it. It is my change, not the maker's, so please don't ask them for help with it. Without it none of this works. Please give the project a star, and read their [credits](https://github.com/nolan2628/ZVE10-Plugin/blob/main/README.en.md#-acknowledgments) too: it stands on the work of many camera hackers.
 * [LibRaw](https://www.libraw.org): the color numbers of the ZV-E10 sensor.
 * [Syphon](https://syphon.github.io) (the copy inside OBS) and [libusb](https://libusb.info).
 * Fonts: [Sora](https://github.com/sora-xor/sora-font) and [Manrope](https://github.com/googlefonts/manrope), both under the SIL Open Font License (see [`fonts`](fonts)), cut down to the letters the app needs.

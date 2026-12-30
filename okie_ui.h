@@ -56,7 +56,7 @@ static void tock() { [NSHapticFeedbackManager.defaultPerformer performFeedbackPa
 @end
 
 enum { T_PILL, T_ROUND, T_MODE, T_ROW };       // text pill, round icon, round icon with name and value, list row
-#define OKIEBLUE rgb(0x6687C6)      // the blue of his thermostat
+#define OKIEBLUE rgb(0x6687C6)      // the blue of my thermostat
 @interface Tap : NSControl
 @property (copy) void (^act)(void);
 @property (nonatomic) NSString *icon, *title, *sub; @property (nonatomic) BOOL on, dot, toggle, glass; @property (nonatomic) NSColor *accent; @property int look; @property (nonatomic) int star; @property (copy) void (^starred)(void);      // star: 0 = the row has none, 1 = empty, 2 = full
@@ -114,7 +114,7 @@ enum { T_PILL, T_ROUND, T_MODE, T_ROW };       // text pill, round icon, round i
 @end
 
 // the white pill that slides: Day / Week / Month / Year
-@interface Segments : NSView @property (nonatomic) NSColor *back; @property (copy) void (^picked)(NSInteger); @property (nonatomic) NSInteger index; - (instancetype)initWithTitles:(NSArray<NSString *> *)t; - (CGFloat)wish; @end
+@interface Segments : NSView @property (nonatomic) NSColor *back; @property (copy) void (^picked)(NSInteger); @property (nonatomic) NSInteger index; - (instancetype)initWithTitles:(NSArray<NSString *> *)t; - (CGFloat)wish; - (void)fill:(CGFloat)w; @end
 @implementation Segments { NSArray<NSString *> *names; Board *thumb; std::vector<CGFloat> xs, ws; NSMutableArray<NSTextField *> *labels; }
 - (instancetype)initWithTitles:(NSArray<NSString *> *)t {
     self = [super initWithFrame:NSMakeRect(0, 0, 10, 36)]; names = t; _index = 0; labels = [NSMutableArray new]; thumb = [Board new]; thumb.fill = white(1); thumb.round = 15; [self addSubview:thumb]; CGFloat x = 3;
@@ -128,6 +128,10 @@ enum { T_PILL, T_ROUND, T_MODE, T_ROW };       // text pill, round icon, round i
 - (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
 - (BOOL)mouseDownCanMoveWindow { return NO; }
 - (CGFloat)wish { return self.frame.size.width; }
+- (void)fill:(CGFloat)w {      // exactly this wide: the room is shared out evenly
+    CGFloat sum = 0; std::vector<CGFloat> t; for (NSTextField *l in labels) { t.push_back(ceil([l.stringValue sizeWithAttributes:@{NSFontAttributeName: l.font}].width) + 4); sum += t.back(); } const CGFloat more = fmax(0, (w - 6 - sum) / t.size()); CGFloat x = 3;
+    for (size_t i = 0; i < t.size(); i++) { xs[i] = round(x); ws[i] = round(x + t[i] + more) - xs[i]; x += t[i] + more; labels[i].frame = NSMakeRect(xs[i], 9.5, ws[i], 18); } [self setFrameSize:NSMakeSize(w, 36)]; [self place:NO]; self.needsDisplay = YES;
+}
 - (void)place:(BOOL)glide {
     thumb.hidden = _index < 0; if (_index < 0) { for (NSTextField *l in labels) l.textColor = white(.78); return; }
     NSRect r = NSMakeRect(xs[_index], 3, ws[_index], 30);
@@ -326,11 +330,12 @@ static const CGFloat ROW = 52, SMALL = 30;
 
 // ---------------------------------------------------------------- a plain slider: name left, value right, thin line below. Double-click = back to normal
 @interface Slide : NSControl
-@property (nonatomic) NSString *key, *name; @property (nonatomic) double lo, hi, def, step, value; @property (nonatomic) NSArray<NSColor *> *rail; @property (nonatomic) NSColor *fill; @property (nonatomic) bool small, both;      // fill = its colour; both = the value goes both ways, so the colour starts at the normal value, not at the left end
+@property (nonatomic) NSString *key, *name; @property (nonatomic) double lo, hi, def, step, value; @property (nonatomic) NSArray<NSColor *> *rail; @property (nonatomic) NSColor *fill; @property (nonatomic) bool small, both, marked; @property (nonatomic) double mark;      // fill = its colour; both = the value goes both ways, so the colour starts at the normal value, not at the left end
 @property (copy) NSString *(^show)(double v); @property (copy) void (^moved)(double v); @property (copy) void (^code)(void);      // code = a small </> behind the name
-- (CGFloat)xAt:(double)v; - (CGFloat)lineY; - (CGFloat)way;
+- (CGFloat)xAt:(double)v; - (CGFloat)lineY; - (CGFloat)way; - (bool)busy;
 @end
 @implementation Slide { double off; bool held, over, onCode; double rolled; }
+- (bool)busy { return held; }
 // like the time bar of a music player: a thin line that glows up to a small round dot. No card around it
 - (CGFloat)kw { return self.small ? 11 : 13; }
 - (CGFloat)side { return 2; }
@@ -340,6 +345,7 @@ static const CGFloat ROW = 52, SMALL = 30;
 - (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
 - (BOOL)mouseDownCanMoveWindow { return NO; }
 - (void)setValue:(double)v { if (v == _value) return; _value = v; self.needsDisplay = YES; }
+- (void)setMark:(double)v { if (v == _mark) return; _mark = v; self.needsDisplay = YES; }
 - (CGFloat)xAt:(double)v { return [self side] + [self kw] / 2 + [self way] * fmin(1, fmax(0, (v - self.lo) / (self.hi - self.lo))); }
 - (CGFloat)lineY { return round(self.bounds.size.height / 2) + (self.small ? 9 : 12); }
 - (NSRect)codeRect { CGFloat x = ceil([self.name sizeWithAttributes:@{NSFontAttributeName: manrope(700, self.small ? 12.5 : 15.5)}].width); return self.code ? NSMakeRect([self side] + x + 2, [self textY] - 3, 34, 25) : NSZeroRect; }
@@ -355,6 +361,7 @@ static const CGFloat ROW = 52, SMALL = 30;
         [white(.24) setFill]; [rest fill]; CGFloat a = self.both ? fmin(kx, dx) : sd, b = self.both ? fmax(kx, dx) : kx;
         if (b - a > 1) { NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(a, y - th / 2, b - a, th) xRadius:th / 2 yRadius:th / 2]; [NSGraphicsContext saveGraphicsState]; glow(c, .75, hot ? 9 : 7); [c setFill]; [p fill]; [NSGraphicsContext restoreGraphicsState]; [[[NSGradient alloc] initWithStartingColor:[c blendedColorWithFraction:.35 ofColor:rgb(0x26251F)] endingColor:c] drawInBezierPath:p angle:self.both && kx < dx ? 180 : 0]; }
     }
+    if (self.marked) { CGFloat mx = [self xAt:self.mark]; [white(.7) setFill]; [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(mx - 1, y - 6, 2, 12) xRadius:1 yRadius:1] fill]; }      // the advised value
     if (!normal && (self.rail || self.both)) { [white(.55) setFill]; [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(dx - .75, y - 4.5, 1.5, 9) xRadius:.75 yRadius:.75] fill]; }      // a small mark = normal
     CGFloat d = [self kw] + (held ? 4 : over ? 2 : 0); NSBezierPath *dot = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(kx - d / 2, y - d / 2, d, d)]; [NSGraphicsContext saveGraphicsState]; glow(c, .9, hot ? 13 : 10); [c setFill]; [dot fill]; [NSGraphicsContext restoreGraphicsState];
     [[c blendedColorWithFraction:.30 ofColor:white(1)] setFill]; [dot fill];
@@ -508,4 +515,24 @@ static const CGFloat ROWH = 42, ROWSTEP = 44;
 @implementation Shade
 - (instancetype)initWithFrame:(NSRect)f { self = [super initWithFrame:f]; CAGradientLayer *g = [CAGradientLayer layer]; g.colors = @[(id)[NSColor colorWithWhite:0 alpha:.25].CGColor, (id)[NSColor colorWithWhite:0 alpha:0].CGColor, (id)[NSColor colorWithWhite:0 alpha:0].CGColor, (id)[NSColor colorWithWhite:0 alpha:.42].CGColor]; g.locations = @[@0, @.14, @.84, @1]; self.layer = g; self.wantsLayer = YES; return self; }
 - (NSView *)hitTest:(NSPoint)p { return nil; }
+@end
+
+// ---------------------------------------------------------------- small numbers on the picture (temperature, time): icon and text side by side on dark glass
+@interface Gauge : NSView
+@property (nonatomic) NSArray<NSArray *> *items; @property (nonatomic) int heat; @property (copy) void (^tapped)(void);      // item = icon, text, 0 fine / 1 warm / 2 hot
+- (CGFloat)fit:(CGFloat)room;
+@end
+@implementation Gauge { NSUInteger used; }
+- (BOOL)isFlipped { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+- (NSFont *)font { return [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightSemibold]; }
+- (CGFloat)wide:(NSArray *)i { return 18 + 5 + ceil([i[1] sizeWithAttributes:@{NSFontAttributeName: [self font]}].width); }
+- (void)setItems:(NSArray *)a { _items = a; self.needsDisplay = YES; }
+- (CGFloat)fit:(CGFloat)room { CGFloat x = 13; used = 0; for (NSArray *i in self.items) { CGFloat w = [self wide:i]; if (x + w + 13 > room) break; x += w + 14; used++; } return used ? x - 14 + 13 : 0; }
+- (void)drawRect:(NSRect)r {
+    [rgb(0x141210, .55) setFill]; [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:18 yRadius:18] fill]; CGFloat x = 13;
+    for (NSUInteger k = 0; k < used && k < self.items.count; k++) { NSArray *i = self.items[k]; int h = [i[2] intValue]; NSColor *c = h == 2 ? rgb(0xFF5A4D) : h ? rgb(0xFFB46A) : white(.92); [okieIcon(i[0], 18, h ? c : white(.7)) drawInRect:NSMakeRect(x, 9, 18, 18)]; [i[1] drawAtPoint:NSMakePoint(x + 23, 10) withAttributes:@{NSFontAttributeName: [self font], NSForegroundColorAttributeName: c}]; x += [self wide:i] + 14; }
+}
+- (void)mouseDown:(NSEvent *)e { if (self.tapped) self.tapped(); }
 @end

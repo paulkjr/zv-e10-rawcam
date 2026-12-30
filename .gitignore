@@ -15,3 +15,5 @@ clips/
 luts/
 *.RAW
 .DS_Store
+plugin/source/
+plugin/out/

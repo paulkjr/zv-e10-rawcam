@@ -1,6 +1,9 @@
 // Line icons from Okie Motor (okie-ui.js), plus iris / half / turn drawn in the same style.
 static NSDictionary<NSString *, NSString *> *okieIcons() {
     static NSDictionary *d = @{
+        @"thermo": @"<path d=\"M14 14.6V5.5a2 2 0 0 0-4 0v9.1a4 4 0 1 0 4 0z\"/><path d=\"M12 10v7\"/>",
+        @"battery": @"<rect x=\"3\" y=\"7.5\" width=\"15\" height=\"9\" rx=\"2.5\"/><path d=\"M21 10.7v2.6M6.5 10.5v3M9.5 10.5v3\"/>",
+        @"follow": @"<path d=\"M4 8.5V5h3.5M16.5 5H20v3.5M20 15.5V19h-3.5M7.5 19H4v-3.5\"/><circle cx=\"12\" cy=\"9.6\" r=\"2.3\"/><path d=\"M7.7 16.6a4.4 4.4 0 0 1 8.6 0\"/>",
         @"plus": @"<path d=\"M12 5v14M5 12h14\"/>",
         @"minus": @"<path d=\"M5 12h14\"/>",
         @"thirds": @"<rect x=\"4\" y=\"4\" width=\"16\" height=\"16\" rx=\"2.5\"/><path d=\"M9.33 4v16M14.67 4v16M4 9.33h16M4 14.67h16\"/>",

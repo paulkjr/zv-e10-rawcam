@@ -35,7 +35,14 @@
 @property (readonly) BOOL hasClients;
 @end
 
-static const int W = 2016, H = 1134, FRAME = W * H;
+static const int W = 2016, H = 1134, FRAME = W * H, FULL = 2 * FRAME;      // bytes of one picture: compressed RAW (1 byte per pixel), full RAW (2 bytes)
+static const int TALL = 1336, FRAME32 = W * TALL;                          // the wide RAW picture (3:2) has 202 lines more. The camera hangs on its side: that is room left and right
+static const int FW = 1792, FH = 1008, FX = 96, FY = 62;                   // 60 pictures per second: only the middle of the picture fits through the camera (zoom 1.13)
+enum { PACKED, FULLRAW, WIDE, FAST, FASTW };                               // kinds of RAW. FAST = 60 while the camera records (the middle), FASTW = 60 while it only waits (the whole picture, needs the HDMI cable in)
+enum { WAITLINE = 3 };                                                     // latency of 60 without a recording: 3 pictures = 50 ms
+static bool is60(int kind) { return kind == FAST || kind == FASTW; }
+static int rowsOf(int kind) { return kind == WIDE ? TALL : kind == FAST ? FH : H; }
+static int colsOf(int kind) { return kind == FAST ? FW : W; }
 static double now() { return CFAbsoluteTimeGetCurrent(); }
 static void say(const char *f, ...) { va_list a; va_start(a, f); vprintf(f, a); va_end(a); printf("\n"); fflush(stdout); }
 
@@ -60,24 +67,37 @@ static double rankOf(int k, int64_t v) {                        // bigger = one 
     return (double)v;
 }
 
+// ---------------------------------------------------------------- RAW quality: compressed or full
+// Compressed = Sony's own packing (1 byte per pixel, 69 MB a second). Full = every pixel as it left the sensor
+// (12 bit in 2 bytes, 137 MB a second). wantKind is the wish of the window, kindNow what the camera sends.
+// Wide = compressed, but 3:2 instead of 16:9, 81 MB a second (for Follow me).
+static std::atomic<int> wantKind{PACKED}, kindNow{PACKED}; static std::atomic<bool> kindOff{false}; static std::atomic<int> ringSlots{45};
+static std::mutex noteMu; static std::string fullNote;
+static std::atomic<bool> recordOk{false}, look60{false};      // may RawCam press the record button for 60? Off: 60 works without a recording. look60 = 60 was pressed again, look if the HDMI cable is in now
+static std::atomic<bool> freeOk{true};      // the button "60 without HDMI": our plugin tells the camera to make 60 without the cable
+static const char *const CABLE = "Plug in the HDMI cable for 60", *const NOCABLE = "60 did not start, plug in the HDMI cable", *const SWITCHON = "Switch on the button below, or plug in the HDMI cable";
+static void hint(const char *t) { std::lock_guard<std::mutex> l(noteMu); fullNote = t; }
+static bool hinted() { std::lock_guard<std::mutex> l(noteMu); return fullNote == CABLE || fullNote == NOCABLE || fullNote == SWITCHON; }
+static void unhint() { if (hinted()) { std::lock_guard<std::mutex> l(noteMu); fullNote.clear(); } }
+static const char *const HOLD = "changes when the card recording is over";
+static void toPacked(const std::string &why) {      // it did not work: back to compressed, and the window says why
+    { std::lock_guard<std::mutex> l(noteMu); fullNote = why; } say("%s: %s, back to compressed", wantKind == WIDE ? "wide RAW" : wantKind == FAST ? "60" : "full RAW", why.c_str()); wantKind = PACKED; kindOff = true;
+}
+
 // ---------------------------------------------------------------- newest frame, USB thread -> picture thread
-struct Mail {
-    std::mutex mu;
-    std::vector<uint8_t> box = std::vector<uint8_t>(FRAME);
-    bool full = false;
-    uint64_t in = 0, replaced = 0; double at = 0, takenAt = 0;
-    dispatch_semaphore_t bell = dispatch_semaphore_create(0);
-    void put(const uint8_t *p) {
-        { std::lock_guard<std::mutex> l(mu); memcpy(box.data(), p, FRAME); in++; at = CACurrentMediaTime(); if (full) replaced++; full = true; }
-        dispatch_semaphore_signal(bell);
-    }
-    bool take(void *dst) {
-        std::lock_guard<std::mutex> l(mu);
-        if (!full) return false;
-        memcpy(dst, box.data(), FRAME); takenAt = at; full = false; return true;
-    }
-};
-static Mail mail;
+#include "feed.h"
+static Mail mail(FRAME, FULL, FRAME32, FW * FH, FRAME);
+#include "follow.h"
+// Click to focus. Column and row as the camera counts its screen (640 x 480). focusWay = how to tell the camera: 0 = not found out yet, clicks do nothing,
+// 1 = Sony's own command (0xD2DC), 2 = a tap through our plugin (REMOTE), 3 = pretend camera
+static std::atomic<int64_t> focusSpot{-1}; static std::atomic<int> focusWay{0};
+static uint32_t cameraSpot(double column, double row) { auto n = [](double v, int m) { return (uint32_t)std::min(m - 1, std::max(0, (int)(v * m))); }; return n(column, 640) << 16 | n(row, 480); }      // 0 to 1 on the sensor picture. NOT checked with the camera yet: the 480 rows may also have black bars
+// The values inside the camera's picture profile, only with our own plugin (REMOTE, 0x9F0D). RAW does not use them, HDMI and card recordings do
+static const bool PP_PROVEN = getenv("RAWCAM_PROFILE") != nullptr;      // becomes true when the numbers have been checked with the camera. Until then the page stays hidden
+enum { PP_FIRST = 345, PP_N = 28 }; static const int PP_NONE = INT32_MIN; static std::atomic<bool> ppThere{false}, ppOpen{false}; static std::atomic<int> ppNow[PP_N], ppWant[PP_N];
+// Temperatures, only with our own version of the camera plugin (command 0x9F0A). Degrees C x 10, -1 = not known.
+static std::atomic<int64_t> cardLeft{-1};             // seconds that still fit on the card
+static std::atomic<int> bodyC10{-1}, cellC10{-1}; static std::atomic<double> liveSince{0};
 static std::atomic<bool> quitting{false};
 static std::mutex statusMu; static std::string status = "starting";
 static std::atomic<uint32_t> camDrops{0}, lostSeq{0}, camSeq{0}, queued{0}; static std::atomic<int> oldBy{0};
@@ -91,8 +111,8 @@ static void setStatus(const std::string &s) {
 struct Camera {
     libusb_context *ctx = nullptr; libusb_device_handle *h = nullptr;
     int intf = 0; uint8_t in = 0, out = 0; uint32_t tid = 0;
-    bool streaming = false, recording = false;
-    std::vector<uint8_t> buf = std::vector<uint8_t>(16 << 20);
+    bool streaming = false, recording = false, hasStatus = false, hasRemote = false; Pipe *pipe = nullptr; double tempAt = 0, tempNew = 0; uint32_t tempCount = 0;
+    std::vector<uint8_t> buf = std::vector<uint8_t>(32 << 20);      // room for 4 pictures in full RAW
     std::string err;
 
     static uint32_t u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
@@ -116,7 +136,7 @@ struct Camera {
     uint32_t container(unsigned timeout = 3000) {
         size_t got = 0; uint32_t total = 0; int zero = 0;
         while (got < 12 || got < total) {
-            int n = 0, rc = libusb_bulk_transfer(h, in, buf.data() + got, 1 << 20, &n, timeout);
+            int n = 0, rc = pipe->read(buf.data() + got, (int)std::min<size_t>(1 << 20, got < 12 ? 12 - got : total - got), &n, timeout);
             if (rc != 0) { fail(std::string("USB read: ") + libusb_error_name(rc)); return 0; }
             if (n == 0) { if (++zero > 4) { fail("USB read: empty"); return 0; } continue; }
             zero = 0; got += n;
@@ -128,9 +148,9 @@ struct Camera {
         return total;
     }
     // command with the small state answer
-    bool ask(uint16_t op, std::initializer_list<uint32_t> p, uint32_t *flags = nullptr) {
+    bool ask(uint16_t op, std::initializer_list<uint32_t> p, uint32_t *flags = nullptr, unsigned ms = 3000) {
         if (!send(op, p)) return false;
-        uint32_t n = container(); if (!n) return false;
+        uint32_t n = container(ms); if (!n) return false;
         if (u16(buf.data() + 4) != 2 || n < 36) return fail("camera refused the command (is the plugin loaded? SD card in?)");
         uint32_t dma = u32(buf.data() + 16), fl = u32(buf.data() + 32);
         if (!container()) return false;
@@ -162,16 +182,68 @@ struct Camera {
         if (rc) return fail(std::string("macOS is holding the camera: ") + libusb_error_name(rc));
         libusb_clear_halt(h, in); libusb_clear_halt(h, out);      // frees the line if an earlier command got stuck
         for (int i = 0, n = 0; i < 16 && libusb_bulk_transfer(h, in, buf.data(), 65536, &n, 150) == 0; i++) {}
+        pipe = new Pipe; if (!pipe->start(ctx, h, in)) return fail("USB read: cannot start");
         if (!send(0x1001, {}) || !container() || !container()) return false;
         uint32_t fl = 0;
         if (!ask(0x9F01, {}, &fl)) return false;
+        hasStatus = fl & (1u << 14); hasRemote = fl & (1u << 16); ppThere = hasRemote && PP_PROVEN; ppAt = 0; tempAt = tempNew = 0; tempCount = 0; bodyC10 = cellC10 = -1;      // only our own plugin version has it
         // Bit 5 (Movie HD 30p) can stay off even when RAW runs fine (seen on a ZV-E10 with firmware 2.03), so it is not a stop sign.
         cmd(0x1002, {1}); remote = cmd(0x9201, {1, 0, 0}) == 0x2001 && cmd(0x9201, {2, 0, 0}) == 0x2001 && cmd(0x9202, {0xC8}) == 0x2001 && cmd(0x9201, {3, 0, 0}) == 0x2001;
         say(remote ? "camera settings: connected" : "camera settings: not available"); err.clear();
+        hasStream = can60(fl); if (!cleanUp()) return false;
+        if (!hdFirst()) return false;
         streaming = true;
         if (!ask(0x9F03, {3, 0})) return false;          // sensor RAW, we are the reader
-        if (!ask(0x9F09, {2, 0})) return false;          // HD 30p, compressed RAW
-        return align();                                  // go: USB only, the SD card is not used
+        if (wantKind != PACKED && sp < LIBUSB_SPEED_SUPER) toPacked("this cable is too slow for it");
+        if (wantKind == WIDE && ++wideStarts > 3) toPacked("the camera lost the connection three times");
+        if (!preset(wantKind == FAST ? PACKED : wantKind.load())) return false;      // HD 30p, compressed or full RAW. 60 starts from there
+        return begin();                                  // go: USB only, the SD card is not used
+    }
+
+    // Never change the RAW size or packing while the camera records to its card: the camera crashed once right after RawCam did that.
+    // The plugin only guards its own USB recording, so ask the camera itself: Sony's own number 0xD21D (1 = recording), and our plugin if it can say so.
+    int64_t cardState = 0; double holdUntil = 0; bool held = false;
+    bool cardRuns() {
+        if (remote) readSettings();
+        bool r = remote && cardState == 1;
+        if (hasRemote && cmd(0x9F0D, {0, 0}, nullptr, 0, &rep) == 0x2001 && rep.size() >= 12 && !u32(&rep[0]) && (u32(&rep[8]) & 1024)) r = true;
+        return r;
+    }
+
+    int kind = PACKED, wideStarts = 0; double kindAt = 0, ppAt = 0; std::vector<double> bad;      // bad = when full or wide RAW made trouble
+    bool preset(int to) {                                // only while the camera is not sending
+        static const uint32_t BITS[3] = {0, 1, 2}; uint32_t fl = 0; kind = to;
+        if (cardRuns()) {                                // stay in the mode the camera is in now, the loop below switches when the recording is over
+            if (!ask(0x9F01, {}, &fl)) return false;
+            kind = fl & (1u << 7) ? WIDE : fl & (1u << 12) ? FULLRAW : PACKED; for (auto &e : edge) e.clear(); same = 0; kindNow = kind; kindAt = now(); return true;
+        }
+        if (err.size()) return false;
+        bool ok = ask(0x9F09, {2, BITS[kind]}, &fl, 9000); auto wide = [&] { return (fl & 1u << 7) != 0; };
+        for (int i = 0; ok && wide() != (kind == WIDE) && i < 30; i++) { usleep(100000); ok = ask(0x9F01, {}, &fl); }      // the sensor part needs a moment
+        if (ok && kind != WIDE && wide()) say("the camera still says 3:2");
+        for (auto &e : edge) e.clear(); same = 0; if (ok && (kind != WIDE || wide())) { kindNow = kind; kindAt = now(); return true; }
+        if (!ok && (kind == PACKED || err != "camera said no")) return false;
+        toPacked(ok ? "the camera did not switch" : "the camera said no"); kind = kindNow = PACKED; kindAt = now(); err.clear(); return ask(0x9F09, {2, 0}, nullptr, 9000);
+    }
+    // "3:2 is on" is only the plugin's own note. Proof that the sensor really sends the lines above and below: they are never the same twice (noise).
+    // Every place of the camera's loop is compared with itself one round later
+    std::vector<uint8_t> edge[64]; int same = 0;
+    bool realWide(const uint8_t *f, uint32_t seq) {
+        const size_t k = seq % std::min(64, std::max(1, ringSlots.load())); std::vector<uint8_t> e(f + 24 * W, f + 25 * W); e.insert(e.end(), f + (TALL - 24) * W, f + (TALL - 23) * W); std::vector<uint8_t> &o = edge[k];
+        const bool stale = o.size() && (!memcmp(o.data(), e.data(), W) || !memcmp(o.data() + W, e.data() + W, W)); o = e; same = stale ? same + 1 : 0; return same < 10;
+    }
+    void trouble() {                                     // three times in a minute = this Mac or cable cannot do it
+        if (kind == PACKED) return; double t = now(); bad.push_back(t); while (bad.size() && t - bad[0] > 60) bad.erase(bad.begin());
+        if (bad.size() >= 3) { bad.clear(); toPacked("too much for this cable or Mac"); }
+    }
+    bool swap() {                                        // the other quality, without a new connection
+        if (kind == FAST) return leave60(true);          // before the next question: this recording is ours
+        if (via60 && !free60) return other60();          // HDMI cable in: nothing has to stop
+        if (cardRuns()) { if (!held) say("the camera records to its card: the RAW quality changes when that is over"); held = true; { std::lock_guard<std::mutex> l(noteMu); if (fullNote.empty()) fullNote = HOLD; } holdUntil = now() + 1; return true; }
+        held = false; { std::lock_guard<std::mutex> l(noteMu); if (fullNote == HOLD) fullNote.clear(); }
+        if (err.size()) return false; if (wantKind == FAST && recordOk) return enter60();
+        if (!ask(0x9F09, {0, 0})) return false;
+        recording = false; usleep(60000); const bool was = via60; via60 = false; return preset(wantKind == FAST ? PACKED : wantKind.load()) && (wantKind == FAST || was ? begin() : align());
     }
 
     // ---- Sony remote commands
@@ -208,6 +280,7 @@ struct Camera {
             uint8_t form = rep[pos++]; std::vector<int64_t> opts;
             if (form == 1) { val(t); val(t); val(t); }
             else if (form == 2) { if (pos + 2 > rep.size()) break; int n = u16(&rep[pos]); pos += 2; while (n-- && ok) opts.push_back(val(t)); }
+            if (code == 0xD21D) cardState = cur; if (code == 0xD242) { movieNow = cur; movieCan = opts; } if (code == 0xD24A) cardLeft = cur;
             for (int k = 0; k < NPROP; k++) if (PROP[k] == code) camNow[k] = cur;
             if (opts.size()) for (int k = 0; k < NPROP; k++) if (DIRECT[k] == code) { std::lock_guard<std::mutex> l(listMu); allowed[k] = opts; }
         }
@@ -217,10 +290,27 @@ struct Camera {
     double lastRead = 0;
     // called between two pictures: one small thing at a time, so no picture is lost
     bool settings() {
+        const bool fast = kind == FAST || via60;         // at 60 only ONE question fits between two calls, or the pictures come late
+        if (hasStatus && now() - tempAt > (via60 ? 11 : fast ? 30 : 5)) {           // the camera reads its sensors every 5 seconds
+            tempAt = now(); if (cmd(0x9F0A, {0}, nullptr, 0, &rep) != 0x2001) { if (err.size() && err != "camera said no") return false; hasStatus = false; }
+            else if (rep.size() >= 16 && u32(&rep[0]) == 0x5355565A) {
+                uint32_t c = u32(&rep[12]); if (c != tempCount) { tempCount = c; tempNew = now(); }
+                const bool fresh = tempNew && now() - tempNew < (fast ? 70 : 30); bodyC10 = fresh ? (int)u32(&rep[4]) : -1; cellC10 = fresh ? (int)u32(&rep[8]) : -1;
+            }
+            if (fast) return true;
+        }
+        if (ppThere && ppOpen) {                       // picture profile values, only while their page is open
+            for (int k = 0; k < PP_N; k++) if (int v = ppWant[k].exchange(PP_NONE); v != PP_NONE) { ppAt = 0; if (cmd(0x9F0D, {2, (uint32_t)(PP_FIRST + k) << 16 | (uint16_t)(int16_t)v}, nullptr, 0, &rep) != 0x2001) return false; say("picture profile value %d -> %d: %s", PP_FIRST + k, v, rep.size() >= 4 && !u32(&rep[0]) ? "done" : "the camera said no"); return true; }
+            if (now() - ppAt > 1) { ppAt = now(); if (cmd(0x9F0D, {1, PP_N << 16 | PP_FIRST}, nullptr, 0, &rep) != 0x2001) return false; const bool ok = rep.size() >= 4 + 4 * PP_N && !u32(&rep[0]); for (int k = 0; k < PP_N; k++) ppNow[k] = ok ? (int)u32(&rep[4 + 4 * k]) : PP_NONE; return true; }
+        }
+        if (int64_t f = focusSpot.exchange(-1); f >= 0 && (focusWay == 1 || (focusWay == 2 && hasRemote))) {
+            uint32_t v = (uint32_t)f; const uint16_t a = focusWay == 1 ? cmd(0x9207, {0xD2DC}, &v, 4) : cmd(0x9F0D, {3, v}, nullptr, 0, &rep); if (!a) return false;
+            say("focus at column %u, row %u: answer %04X %d", v >> 16, v & 0xFFFF, a, focusWay == 2 && rep.size() >= 4 ? (int)u32(&rep[0]) : 0); return true;
+        }
         if (!remote) return true;
         bool todo = focusMove != 0; for (int k = 0; k < NPROP; k++) todo |= camWant[k] >= 0;
         double t = now();
-        if (t - lastRead > (todo ? 0.05 : 1.0)) { lastRead = t; if (!readSettings()) return err.empty(); }
+        if (t - lastRead > (todo ? 0.05 : via60 ? 3.0 : fast ? 20.0 : 1.0)) { lastRead = t; if (!readSettings()) return err.empty(); if (fast && !todo) return true; }
         if (int m = focusMove) { int one = m > 0 ? std::min(m, 7) : std::max(m, -7); int16_t v = one; focusMove -= one; if (!cmd(0x9207, {0xD2D1}, &v, 2)) return false; }
         for (int k = 0; k < NPROP; k++) {
             int64_t want = camWant[k], cur = camNow[k]; Step &s = st[k];
@@ -244,7 +334,7 @@ struct Camera {
         return true;
     }
 
-    // The camera writes frames into a loop of 45 places. Bug in the plugin (v1.1.4): at a start it still sees the
+    // The camera writes frames into a loop of 45 places (22 in full RAW). Bug in the plugin (v1.1.4): at a start it still sees the
     // place where the last run stopped and counts the way to place 0 as finished frames. From then on it hands out
     // places that are not written yet, so the picture is 0 to 44 frames (1.5 s) old. The count also slips when the
     // Mac hangs for more than a second. Way out: stop exactly when the loop is back at place 0, then start again.
@@ -270,11 +360,12 @@ struct Camera {
     bool align() {
         for (int tries = 1; ; tries++) {
             recording = true; waiting = 0; Loop l;
-            if (!ask(0x9F09, {1, 0})) return false;
+            if (!ask(0x9F09, {1, kind == FULLRAW ? 1u : 0u})) return false;
             double t = now();
             do { l = look(); usleep(1000); } while (l.ok && !l.cleared && now() - t < 0.4);
             do { l = look(); usleep(1000); } while (l.ok && (l.slot < 1 || !l.written) && now() - t < 0.8);
             if (!l.ok) return fail("camera does not answer");
+            ringSlots = l.slots;
             int b = l.written ? framesOld() : -1;
             say("start %d: picture is %d frames old", tries, b);
             oldBy = b < 0 ? 0 : b;
@@ -286,13 +377,14 @@ struct Camera {
         }
     }
     uint32_t waiting = 0, dropsSeen = 0;
-    // pulls up to n frames, hands over only the newest one
+#include "sixty.h"
+    // pulls up to n frames. Which one is shown, and when, is up to the waiting line (feed.h)
     bool pull(uint32_t &lastSeq, bool &gotFrame) {
         gotFrame = false;
-        if (!send(0x9F07, {waiting > 1 ? 4u : 2u, 35})) return false;   // behind? take more at once, only the newest is shown
+        if (!send(0x9F07, {waiting > 1 ? 4u : 2u, 35})) return false;   // behind? take more at once
         uint32_t n = container(); if (!n) return false;
         if (u16(buf.data() + 4) != 2) return fail("camera stopped sending");
-        const uint8_t *newest = nullptr; size_t pos = 12;
+        size_t pos = 12;
         while (pos + 52 <= n) {
             const uint8_t *q = buf.data() + pos;
             if (u32(q) != 0x4655565A) return fail("lost sync");
@@ -303,19 +395,23 @@ struct Camera {
             pos += (size_t)fb + ab;
             camDrops = u32(q + 28);
             if (!fb) continue;
-            if (w != W || hh != H || enc != 2 || fb < FRAME) return fail("camera is in another RAW format, set HD 30P and cRAW");
+            if (w != W || (int)hh != rowsOf(kind) || enc != (kind == FULLRAW ? 1u : 2u) || fb < mail.bytes[kind]) { if (now() - kindAt < 2) continue; return fail("camera is in another RAW format, set it to HD 30p"); }      // right after a switch: one from before
             if (lastSeq && seq > lastSeq + 1) lostSeq += seq - lastSeq - 1;
-            lastSeq = seq; newest = f; camSeq = seq;
+            lastSeq = seq; camSeq = seq; if (kind == WIDE && wantKind == WIDE && !realWide(f, seq)) { toPacked("the sensor does not send the wider picture"); continue; } mail.put(f, kind, seq); gotFrame = true;
             uint32_t written = u32(q + 32); waiting = written > seq + 1 ? written - seq - 1 : 0; queued = waiting;
         }
-        if (newest) { mail.put(newest); gotFrame = true; }
         return container() != 0;      // the closing answer
     }
     void close() {
         if (!h) return;
-        if (recording) { recording = false; ask(0x9F09, {0, 0}); }
+        if (kind == FAST || onAir) { err.clear(); if (!leave60(false)) say("60 did not end properly, the next connection cleans up"); }
+        bool fine = true; if (recording) { recording = false; fine = ask(0x9F09, {0, 0}); }
+        if (kind == WIDE && streaming && fine && !cardRuns()) { usleep(60000); ask(0x9F09, {2, 0}, nullptr, 9000); }      // never leave the camera in 3:2
+        kind = PACKED; onAir = via60 = false; mail.period = 1001.0 / 30000; ppThere = false;
+        if (free60) { if (fine && err.empty()) order(2); free60 = false; }
         if (streaming) { streaming = false; ask(0x9F04, {1}); }
-        libusb_release_interface(h, intf); libusb_close(h); h = nullptr;
+        if (pipe) { if (pipe->stop()) delete pipe; pipe = nullptr; }
+        libusb_release_interface(h, intf); libusb_close(h); h = nullptr; bodyC10 = cellC10 = -1; liveSince = 0;
         say("camera released");
     }
 };
@@ -326,39 +422,49 @@ static void cameraThread() {
     Camera c;
     while (!quitting) {
         if (c.open()) {
-            setStatus("live");
+            setStatus("live"); mail.forget(); liveSince = now();
             uint32_t seq = 0; double last = now(); bool got = false;
-            while (!quitting && c.pull(seq, got)) {
+            while (!quitting && (c.kind == FAST || c.via60 ? c.pull60(seq, got) : c.pull(seq, got))) {
                 if (got) last = now();
                 if (!c.settings()) break;
+                if (c.kind == FAST) { if (!got || now() - last > 1) c.quiet60(last); if (wantRealign.exchange(false)) c.went = false; if (wantKind == FAST) continue; }
+                const uint32_t before = seq; if (!c.beat(seq)) break; if (before && !seq) last = now();
+                if ((look60.exchange(false) && wantKind == FAST && !recordOk && !c.via60) || (c.free60 && !freeOk)) { if (!c.again()) break; seq = 0; last = now(); }
+                if (c.via60 && c.wish() == c.kind) { if (wantRealign.exchange(false)) c.went = false; continue; }      // everything below is for the way of 30
+                if (c.wideStarts && now() - c.kindAt > 30) c.wideStarts = 0;
+                if (c.wish() != c.kind && now() > c.holdUntil) { const int was = c.kind; const double t0 = now(); if (!c.swap()) break; last += now() - t0; if (c.kind != was) { say("RAW: %s", c.kind == FASTW ? "60 pictures per second, the camera only waits" : c.kind == FAST ? "60 pictures per second" : c.kind == WIDE ? "wide" : c.kind == FULLRAW ? "full" : "compressed"); mail.forget(); seq = 0; last = now(); continue; } }
                 if (wantRealign.exchange(false)) c.dropsSeen = camDrops + 1;
+                else if (camDrops != c.dropsSeen) c.trouble();
                 if (camDrops != c.dropsSeen) {           // the Mac hung for a moment: the count slipped, line up again
                     say("camera had to drop %u frames, lining up again", camDrops - c.dropsSeen);
                     if (!c.ask(0x9F09, {0, 0})) break;
-                    c.recording = false; usleep(60000); seq = 0;
-                    if (!c.align()) break;
+                    c.recording = false; usleep(60000); seq = 0; const bool often = now() - c.lined < 15; c.lined = now();
+                    if (!(often ? c.begin() : c.align())) break;      // twice in a short time: maybe the HDMI cable is in now and the camera makes 60
                 }
-                else if (now() - last > 4) { c.fail("camera sends no picture"); break; }
+                else if (now() - last > 4) { c.trouble(); c.fail("camera sends no picture"); break; }
             }
         }
-        if (!quitting) setStatus(c.err);
-        c.close(); for (int k = 0; k < NPROP; k++) { camNow[k] = -1; camWant[k] = -1; }
+        if (!quitting) setStatus(c.err); const bool cut = (c.kind == FAST || c.onAir) && !quitting; const std::string why = c.err;
+        c.close(); if (cut) toPacked("the connection broke (" + why + ")"); for (int k = 0; k < NPROP; k++) { camNow[k] = -1; camWant[k] = -1; }
         for (int i = 0; i < 20 && !quitting; i++) usleep(100000);
     }
     if (c.ctx) libusb_exit(c.ctx);
 }
 
+static std::atomic<bool> wideClip{false};
 static void playThread(std::string path) {
     FILE *f = fopen(path.c_str(), "rb"); uint8_t hd[4096];
     if (!f || fread(hd, 1, 4096, f) != 4096 || memcmp(hd, "ZCR1", 4)) { say("cannot play %s", path.c_str()); exit(1); }
     uint32_t w, h, enc, fb, n; memcpy(&w, hd + 8, 4); memcpy(&h, hd + 12, 4); memcpy(&enc, hd + 20, 4); memcpy(&fb, hd + 32, 4); memcpy(&n, hd + 36, 4);
-    if (w != W || h != H || enc != 2 || !n) { say("clip format not supported"); exit(1); }
-    setStatus("playing a clip"); std::vector<uint8_t> b(fb);
+    uint32_t num, den; memcpy(&num, hd + 24, 4); memcpy(&den, hd + 28, 4); const int kind = enc == 1 ? FULLRAW : h == TALL ? WIDE : w == FW ? FAST : den && num / den > 45 ? FASTW : PACKED; const double step = is60(kind) && num && den ? (double)den / num : 1001.0 / 30000; if ((int)w != colsOf(kind) || (int)h != rowsOf(kind) || (enc != 2 && kind != FULLRAW) || fb < mail.bytes[kind] || !n) { say("clip format not supported"); exit(1); }
+    if (kind == WIDE) wideClip = true; else wantKind = kindNow = kind;
+    mail.period = step; setStatus("playing a clip"); std::vector<uint8_t> b(fb);
     double t = now();
     for (uint32_t i = 0; !quitting; i = (i + 1) % n) {
         fseeko(f, 4096 + (off_t)i * fb, SEEK_SET);
         if (fread(b.data(), 1, fb, f) != fb) continue;
-        mail.put(b.data()); t += 1001.0 / 30000; double s = t - now(); if (s > 0) usleep(s * 1e6);
+        if (kind == WIDE) kindNow = wantKind == WIDE ? WIDE : PACKED;      // a wide clip can play both, like the camera: the normal one is cut out of the middle
+        mail.put(b.data() + (kind == WIDE && kindNow == PACKED ? W * 100 : 0), kind == WIDE ? kindNow.load() : kind, i + 1); t += step; double s = t - now(); if (s > 0) usleep(s * 1e6);
     }
     fclose(f);
 }
@@ -373,13 +479,14 @@ static M3 inv(const M3 &m) {
             (m[3]*m[7]-m[4]*m[6])/d, (m[1]*m[6]-m[0]*m[7])/d, (m[0]*m[4]-m[1]*m[3])/d};
 }
 static const M3 XYZ2CAM = {.6355,-.2067,-.0490, -.3653,1.1542,.2400, -.0406,.1258,.5506};   // ZV-E10, LibRaw / Adobe
-static M3 sgamut3cine() {
-    double x[3] = {.766,.225,.089}, y[3] = {.275,.800,-.087}, wx = .3127, wy = .3290; M3 m;
+static M3 primaries(const double *x, const double *y) {      // red, green, blue of a colour space -> XYZ, white = D65
+    const double wx = .3127, wy = .3290; M3 m;
     for (int i = 0; i < 3; i++) { m[i] = x[i]/y[i]; m[3+i] = 1; m[6+i] = (1-x[i]-y[i])/y[i]; }
     M3 k = inv(m); double wv[3] = {wx/wy, 1, (1-wx-wy)/wy};
     for (int i = 0; i < 3; i++) { double s = k[i*3]*wv[0] + k[i*3+1]*wv[1] + k[i*3+2]*wv[2]; for (int r = 0; r < 3; r++) m[r*3+i] *= s; }
     return m;
 }
+static M3 sgamut3cine() { static const double x[3] = {.766,.225,.089}, y[3] = {.275,.800,-.087}; return primaries(x, y); }
 static void colour(Params &P, double T, double tint, double stops) {
     T = fmin(fmax(T, 2000), 12000); double x, y;
     if (T < 4000) {
@@ -400,6 +507,18 @@ static void colour(Params &P, double T, double tint, double stops) {
     static const M3 XYZ2709 = {3.2404542,-1.5371385,-.4985314, -.9692660,1.8760108,.0415560, .0556434,-.2040259,1.0572252};
     M3 n7 = mul(XYZ2709, sgamut3cine());
     for (int j = 0; j < 3; j++) { P.n0[j] = n7[j]; P.n1[j] = n7[3+j]; P.n2[j] = n7[6+j]; }
+}
+
+// ---------------------------------------------------------------- picture modes, like PP1 to PP10 in the camera, but for the RAW picture
+struct Mode { float m0[4], m1[4], m2[4]; float a, b; uint32_t gamma, pad; };      // same as in okie_curve.h
+enum { GA_AUTO, GA_709, GA_CINE1, GA_CINE2, GA_SLOG2, GA_SLOG3, GA_HLG }; enum { CO_709, CO_CINE, CO_WIDE, CO_2020 };
+static const struct Ready { int pp; NSString *name; int gamma, colour; } READY[] = {{0, @"Auto", GA_AUTO, 0}, {4, @"Normal", GA_709, CO_709}, {5, @"Cine1", GA_CINE1, CO_709}, {6, @"Cine2", GA_CINE2, CO_709}, {7, @"S-Log2", GA_SLOG2, CO_WIDE}, {8, @"S-Log3", GA_SLOG3, CO_CINE}, {9, @"S-Log3", GA_SLOG3, CO_WIDE}, {10, @"HLG", GA_HLG, CO_2020}};
+static const int NREADY = sizeof READY / sizeof *READY;
+static Mode modeOf(int gamma, int colour) {
+    static const double X[4][3] = {{.64, .30, .15}, {.766, .225, .089}, {.730, .140, .100}, {.708, .170, .131}}, Y[4][3] = {{.33, .60, .06}, {.275, .800, -.087}, {.280, .855, -.050}, {.292, .797, .046}}; Mode m = {};
+    const M3 k = mul(inv(primaries(X[colour], Y[colour])), sgamut3cine()); for (int j = 0; j < 3; j++) { m.m0[j] = k[j]; m.m1[j] = k[3 + j]; m.m2[j] = k[6 + j]; } m.gamma = gamma;
+    if (gamma == GA_CINE1 || gamma == GA_CINE2) { const double top = gamma == GA_CINE1 ? 1.09 : 1, grey = gamma == GA_CINE1 ? .33 : .30; double lo = .1, hi = 1000; for (int i = 0; i < 60; i++) { double a = sqrt(lo * hi); (log(1 + .18 * a) / log(1 + 4.6 * a) * top < grey ? lo : hi) = a; } m.a = lo; m.b = top / log(1 + 4.6 * lo); }      // 460 % of light fits in, grey at 33 / 30 %
+    return m;
 }
 
 // ---------------------------------------------------------------- app
@@ -426,11 +545,23 @@ static const Knob KNOBS[] = {
     {@"look",     @"Strength",   0, 1, 1,           G_LUT,    .01, 0, 100,   @"%.0f"},
 };
 struct Adj { NSString *key, *title, *tip; double lo, hi, def, step; };      // one SLIDER line of shaders.metal
-static const CGFloat PANELMIN = 380, FEEDMIN = 340, PANEL = 440;      // his wide thermostat: glass column 451 next to the picture
+static const CGFloat PANELMIN = 380, FEEDMIN = 340, PANEL = 440;      // my wide thermostat: glass column 451 next to the picture
 static const int64_t FSTOPS[] = {140, 160, 180, 200, 220, 250, 280, 320, 350, 400, 450, 500, 560, 630, 710, 800, 900, 1000, 1100, 1300, 1400, 1600};
 
-@interface Screen : NSView @property (weak) CALayer *pic; @property int turn; @property (nonatomic) bool grid; @end        // the viewfinder: keeps the picture's shape
-@implementation Screen { CAShapeLayer *lines; }
+@interface Screen : NSView @property (weak) CALayer *pic; @property int turn; @property (nonatomic) bool grid; @property (copy) bool (^clicked)(double x, double y); @end        // the viewfinder: keeps the picture's shape
+@implementation Screen { CAShapeLayer *lines, *ring; NSPoint downAt; }
+- (NSRect)picRect { CGFloat w = self.bounds.size.width, h = self.bounds.size.height; bool side = self.turn % 180 != 0; CGFloat k = side ? fmin(w / H, h / W) : fmin(w / W, h / H), pw = (side ? H : W) * k, ph = (side ? W : H) * k; return NSMakeRect((w - pw) / 2, (h - ph) / 2, pw, ph); }
+- (BOOL)acceptsFirstMouse:(NSEvent *)e { return getenv("RAWCAM_TEST") != nullptr; }      // the click that brings the window to the front must not move the focus
+- (void)mouseDown:(NSEvent *)e { downAt = e.locationInWindow; }
+- (void)mouseUp:(NSEvent *)e {      // a click, not a pull. x and y: 0 to 1 from the top left of the picture you see
+    NSPoint q = e.locationInWindow; if (hypot(q.x - downAt.x, q.y - downAt.y) > 4 || !self.clicked) return; NSPoint p = [self convertPoint:q fromView:nil]; NSRect r = [self picRect]; if (!NSPointInRect(p, r)) return;
+    if (self.clicked((p.x - r.origin.x) / r.size.width, 1 - (p.y - r.origin.y) / r.size.height)) [self ringAt:p];
+}
+- (void)ringAt:(NSPoint)p {      // like on a phone: a ring closes around the place and goes away
+    tock(); [CATransaction begin]; [CATransaction setDisableActions:YES]; [ring removeFromSuperlayer]; ring = [CAShapeLayer layer]; ring.bounds = CGRectMake(0, 0, 64, 64); ring.position = p; CGPathRef c = CGPathCreateWithEllipseInRect(CGRectMake(1, 1, 62, 62), NULL); ring.path = c; CGPathRelease(c); ring.fillColor = nil; ring.strokeColor = white(.95).CGColor; ring.lineWidth = 1.6; ring.shadowOpacity = .5; ring.shadowRadius = 3; ring.shadowOffset = CGSizeZero; ring.opacity = 0; [self.layer addSublayer:ring];
+    CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:@"transform.scale"]; a.fromValue = @1.45; a.toValue = @1; a.duration = .26; a.timingFunction = [CAMediaTimingFunction functionWithControlPoints:.2 :.8 :.2 :1]; [ring addAnimation:a forKey:@"in"];
+    CAKeyframeAnimation *o = [CAKeyframeAnimation animationWithKeyPath:@"opacity"]; o.values = @[@0, @1, @1, @0]; o.keyTimes = @[@0, @.1, @.75, @1]; o.duration = getenv("RAWCAM_TEST") ? 6 : 1.6; [ring addAnimation:o forKey:@"out"]; [CATransaction commit];
+}
 - (void)setGrid:(bool)g { _grid = g; self.needsLayout = YES; }
 - (void)layout {
     [super layout]; if (!self.pic) return;
@@ -448,25 +579,27 @@ static const int64_t FSTOPS[] = {140, 160, 180, 200, 220, 250, 280, 320, 350, 40
 @property NSString *home, *still; @property int stillAt;
 @end
 
-static NSString *const BIN = @"removed";      // what he took out of the list. The files stay on the disk
+static NSString *const BIN = @"removed";      // what you took out of the list. The files stay on the disk
 static NSString *const FAVS = @"Favorites";      // the first LUT folder
 @implementation App {
     id<MTLDevice> dev; id<MTLCommandQueue> q;
     std::mutex pmu;                                              // guards everything the picture thread borrows from the window
     NSDictionary<NSString *, id<MTLComputePipelineState>> *pipes; id<MTLTexture> lut; Params P; MPSImageGaussianBlur *blur; NSString *photo; NSDate *shaderDate; std::vector<Adj> adj; CodeBox *codeBox; NSString *codeNow, *codeBefore; std::atomic<int> slowLeft, slowCount;
     id<MTLBuffer> raw[3]; dispatch_semaphore_t slots;
-    id<MTLTexture> mosaic, hist[2], log3, soft, graded, glowA, glowB, final_, check;
+    id<MTLTexture> moded, tinyIn, tinyMode, tinyOut; id<MTLBuffer> tileBuf; id<MTLComputePipelineState> modePipe, shrinkPipe, tilePipe; int gammaNow, colourNow; std::atomic<bool> tilesOn, tilesBusy, autoNormal; Board *modeBoard; NSMutableArray<Shot *> *tiles; Segments *gammaPick, *colourPick; NSTextField *gammaName, *colourName, *modeNote;
+    id<MTLTexture> mosaic, hist[2], log3, soft, graded, glowA, glowB, final_, check, whole, wholeCheck; int rowsNow;      // final_ and check: what goes out, always 16:9. whole = the wide picture before the cut
     MPSImageBilinearScale *scaler; CAMetalLayer *layer; SyphonMetalServer *syphon;
     NSWindow *win; Board *root, *panel; Screen *screen; Shade *shade; NSTextField *head, *headSub; CAGradientLayer *glassy; Wheel *wheel; Reel *reel; NSView *rule; Strip *strip, *folderStrip; Tabs *tabs; Segments *shape; NSScrollView *list; Slide *strength; NSMutableArray<Slide *> *slides; Grip *grip;
     NSTextField *pageName, *pageState, *eyebrow, *state, *number, *numbers; NSMutableDictionary<NSString *, Tap *> *modes; NSColor *accent; CGFloat numWide, numMax, eyeY; double gripFrom; bool turning, liveBad; NSString *liveText;
-    Tap *eyeBtn, *gridBtn, *turnBtn, *photoBtn, *panelBtn, *minus, *plus;
+    Tap *eyeBtn, *gridBtn, *turnBtn, *photoBtn, *panelBtn, *followBtn, *minus, *plus;
     int page, group; NSString *param, *devInfo; std::vector<int64_t> shownOptions; double touched, focusAt; NSTimer *camTimer, *saveTimer; double rollK;
     NSMutableDictionary *set; NSArray<NSString *> *lutFiles, *groupNames; NSMutableDictionary<NSString *, NSMutableArray *> *groups; NSInteger folderAt; NSArray<NSString *> *allNames; NSMutableDictionary<NSString *, NSString *> *called, *homeOf; NSMutableSet<NSString *> *hiddenOnes, *pickedLuts; NSMutableArray<NSString *> *binLuts, *binFolders; NSMutableDictionary<NSString *, NSArray *> *binned; int editing; NSString *editId, *backTo, *hintText; NSArray *planBefore; NSTextField *editHint, *nameField; Board *nameBox; void (^named)(NSString *);
     std::thread usb, pic; std::atomic<uint64_t> shown; std::atomic<bool> visible; std::atomic<double> gpuMs, lagMs; uint32_t lastSeqShown;
-    std::atomic<int> recLeft; FILE *recFile; uint32_t recCount; NSString *recPath;
+    std::atomic<int> recLeft; FILE *recFile; uint32_t recCount; int recKind; NSString *recPath; Segments *quality, *freeSwitch; NSTextField *qualityName, *qualityNote, *freeName, *lineNote; Slide *line; Gauge *gauge; double tipAt; Mail::Tip tip;
     uint64_t lastShown; double lastT; id activity; double worstMs;
     // the Light page
-    id<MTLComputePipelineState> curvePipe, peekPipe; id<MTLBuffer> curveBuf, peekBuf; id<MTLTexture> curved; std::atomic<bool> peekOn, peekBusy; std::vector<uint8_t> peekPix; Graph peekGraph;
+    Finder finder; Pan pan; double panAt; std::atomic<bool> following; std::atomic<int> viewTurn; std::atomic<double> cutTop; id<MTLComputePipelineState> seePipe, cutPipe, growPipe, blowPipe; id<MTLTexture> cleaned, rawBig; int colsNow; id<MTLBuffer> seeBuf; int ppShown;
+    id<MTLComputePipelineState> curvePipe, peekPipe, fullPipe; id<MTLBuffer> curveBuf, peekBuf; id<MTLTexture> curved; std::atomic<bool> peekOn, peekBusy; std::vector<uint8_t> peekPix; Graph peekGraph;
     Curves curves; Board *light; CurveCard *card; NSMutableArray<Turn *> *turns; NSMutableArray<Shot *> *ready; Shot *autoBtn, *resetBtn; NSDictionary *before; double shotsAt; int peekTurn; NSDictionary *places; NSArray *sizes; NSRect pullFrom; int pullX, pullY; double pullPanel, pullSpare;
 }
 
@@ -504,7 +637,7 @@ static NSString *const FAVS = @"Favorites";      // the first LUT folder
         NSTextCheckingResult *m = [rx firstMatchInString:l options:0 range:NSMakeRange(0, l.length)]; if (!m) return [NSString stringWithFormat:@"%d: A slider line looks like this:  SLIDER(name, \"Name on the page\", 0, 1, 0.5, 0.01)", n];
         auto g = [&](int k) { NSRange q = [m rangeAtIndex:k]; return q.length && q.location != NSNotFound ? [l substringWithRange:q] : @""; }; Adj a = {g(1), g(2), g(7), g(3).doubleValue, g(4).doubleValue, g(5).doubleValue, g(6).doubleValue};
         if (a.hi <= a.lo) return [NSString stringWithFormat:@"%d: The highest value must be bigger than the lowest.", n]; if (a.step <= 0) return [NSString stringWithFormat:@"%d: The step must be bigger than 0.", n]; if (a.def < a.lo || a.def > a.hi) return [NSString stringWithFormat:@"%d: The normal value must be between %g and %g.", n, a.lo, a.hi];
-        for (auto &b : out) if ([b.key isEqual:a.key]) return [NSString stringWithFormat:@"%d: The name %@ is used twice.", n, a.key]; bool mine = false; for (auto &b : adj) mine |= [b.key isEqual:a.key]; if (!mine && [@[@"lut", @"look", @"lutOn", @"normal", @"turn", @"view", @"grid", @"page", @"param", @"group", @"panelTall", @"panelWide", @"panelOff", @"curve", @"favLuts", @"lutPlan", @"lutFolders", @"lutRules", @"myLUT", @"myLook", @"iso", @"shutter", @"fstop", @"focus", @"stops", @"kelvin", @"tint", @"noise", @"glowSize", @"sat", @"shadows", @"sharp", @"contrast", @"highs", @"hue", @"glow", @"blacks", @"tab", @"wheel", @"strip", @"panel", @"name", @"folder", @"width", @"height"] containsObject:a.key]) return [NSString stringWithFormat:@"%d: The app already uses the name %@. Take another one.", n, a.key];
+        for (auto &b : out) if ([b.key isEqual:a.key]) return [NSString stringWithFormat:@"%d: The name %@ is used twice.", n, a.key]; bool mine = false; for (auto &b : adj) mine |= [b.key isEqual:a.key]; if (!mine && [@[@"lut", @"look", @"lutOn", @"normal", @"gamma", @"gamut", @"profile", @"turn", @"view", @"grid", @"page", @"param", @"group", @"panelTall", @"panelWide", @"panelOff", @"curve", @"favLuts", @"lutPlan", @"lutFolders", @"lutRules", @"myLUT", @"myLook", @"rawFull", @"wide", @"sixty", @"noCable", @"recordFor60", @"follow", @"focusWay", @"seen", @"buffer", @"buffer60", @"bufferWait", @"celsius", @"temp", @"iso", @"shutter", @"fstop", @"focus", @"stops", @"kelvin", @"tint", @"noise", @"glowSize", @"sat", @"shadows", @"sharp", @"contrast", @"highs", @"hue", @"glow", @"blacks", @"tab", @"wheel", @"strip", @"panel", @"name", @"folder", @"width", @"height"] containsObject:a.key]) return [NSString stringWithFormat:@"%d: The app already uses the name %@. Take another one.", n, a.key];
         if (out.size() == 32) return [NSString stringWithFormat:@"%d: 32 sliders is the most.", n]; out.push_back(a);
     }
     return nil;
@@ -545,7 +678,7 @@ static NSString *const FAVS = @"Favorites";      // the first LUT folder
 - (void)fillParams {      // the caller holds the lock
     auto g = [&](NSString *k) { return [self->set[k] doubleValue]; };
     colour(P, g(@"kelvin"), g(@"tint"), g(@"stops"));
-    P.look = [set[@"lutOn"] boolValue] ? g(@"look") : 0; P.normal = [set[@"normal"] boolValue];
+    P.look = [set[@"lutOn"] boolValue] ? g(@"look") : 0; { int ga = [set[@"gamma"] intValue], co = [set[@"gamut"] intValue]; if (ga <= GA_AUTO || ga > GA_HLG) { const bool n = [set[@"normal"] boolValue]; ga = n ? GA_709 : GA_SLOG3; co = n ? CO_709 : CO_CINE; } gammaNow = ga; colourNow = MIN(3, MAX(0, co)); P.normal = gammaNow == GA_709 && colourNow == CO_709; }
     P.nr = g(@"noise"); P.sharp = g(@"sharp"); P.sat = g(@"sat"); P.shadows = g(@"shadows"); P.highs = g(@"highs"); P.blacks = g(@"blacks"); P.contrast = g(@"contrast"); P.hue = g(@"hue") * M_PI / 180;
     if (straight(curves)) curveBuf = nil; else { std::vector<float> t = curveTable(curves, CURVE_N); curveBuf = [dev newBufferWithBytes:t.data() length:t.size() * 4 options:MTLResourceStorageModeShared]; }
     P.glow = g(@"glow"); for (size_t i = 0; i < adj.size(); i++) P.user[i] = g(adj[i].key); P.view = [set[@"view"] intValue];
@@ -559,17 +692,27 @@ static NSString *const FAVS = @"Favorites";      // the first LUT folder
     const uint8_t *b = (const uint8_t *)peekBuf.contents; const size_t n = (W / PEEK) * (H / PEEK); auto px = std::make_shared<std::vector<uint8_t>>(b, b + n * 4); auto g = std::make_shared<Graph>(countPixels(b, n)); peekBusy = false;
     dispatch_async(dispatch_get_main_queue(), ^{ if (!self->card || !self->peekOn) return; self->peekPix = *px; self->peekGraph = *g; [self->card setGraph:*g]; if (now() - self->shotsAt > 1 || self->peekTurn != self->screen.turn) [self drawShots]; });
 }
-- (void)recordFrame:(const void *)bytes {
-    if (recLeft <= 0) return;
+- (void)tilesReady {
+    const size_t n = (W / PEEK) * (H / PEEK) * 4; const uint8_t *b = (const uint8_t *)tileBuf.contents; auto px = std::make_shared<std::vector<uint8_t>>(b, b + n * NREADY); tilesBusy = false;
+    dispatch_async(dispatch_get_main_queue(), ^{ if (!self->tilesOn || !self->tiles) return; for (int i = 0; i < NREADY; i++) { std::vector<uint8_t> one(px->begin() + i * n, px->begin() + (i + 1) * n); self->tiles[i].pic = shotImage(one, W / PEEK, H / PEEK, self->screen.turn, self->curves); } });
+}
+- (void)recordFrame:(const void *)bytes kind:(int)kind {
+    if (recLeft <= 0) return; if (recFile && kind != recKind) recLeft = 1; else recKind = kind; const size_t size = mail.bytes[recKind];      // a clip has one kind of RAW: a change ends it
     if (!recFile) {
         recFile = fopen(recPath.fileSystemRepresentation, "wb"); recCount = 0; if (!recFile) { recLeft = 0; return; }
         uint8_t z[4096] = {}; fwrite(z, 1, sizeof z, recFile);
     }
-    if (fwrite(bytes, 1, FRAME, recFile) == (size_t)FRAME) recCount++; else recLeft = 1;
+    if (kind != recKind) {} else if (fwrite(bytes, 1, size, recFile) == size) recCount++; else recLeft = 1;
     if (--recLeft == 0) {
-        uint8_t hd[4096] = {'Z', 'C', 'R', '1'}; uint32_t f[] = {1, (uint32_t)W, (uint32_t)H, 12, 2, 30000, 1001, (uint32_t)FRAME, recCount, 0, 0, 1}; memcpy(hd + 4, f, sizeof f);
+        uint8_t hd[4096] = {'Z', 'C', 'R', '1'}; uint32_t f[] = {1, (uint32_t)colsOf(recKind), (uint32_t)rowsOf(recKind), 12, recKind == FULLRAW ? 1u : 2u, is60(recKind) ? 60000u : 30000u, 1001, (uint32_t)size, recCount, 0, 0, 1}; memcpy(hd + 4, f, sizeof f);
         fseeko(recFile, 0, SEEK_SET); fwrite(hd, 1, sizeof hd, recFile); fclose(recFile); recFile = nullptr; say("RAW clip: %u frames, %s", recCount, recPath.UTF8String);
     }
+}
+- (void)rooms:(int)kind {      // everything between the RAW picture and the finished one. At 60 the first steps are smaller, then the picture is made as big as always
+    const int cw = colsOf(kind), ch = rowsOf(kind), R = kind == WIDE ? TALL : H; colsNow = cw; rowsNow = ch; mosaic = [self tex:MTLPixelFormatR32Float w:cw h:ch]; for (int i = 0; i < 2; i++) hist[i] = [self tex:MTLPixelFormatRG32Float w:cw h:ch];
+    log3 = [self tex:MTLPixelFormatRGBA16Float w:cw h:ch]; soft = [self tex:MTLPixelFormatRGBA16Float w:W h:R]; const bool big = ch != R; cleaned = big ? [self tex:MTLPixelFormatRGBA16Float w:cw h:ch] : soft; rawBig = big ? [self tex:MTLPixelFormatRG32Float w:W h:R] : nil; graded = [self tex:MTLPixelFormatRGBA16Float w:W h:R]; curved = [self tex:MTLPixelFormatRGBA16Float w:W h:R]; moded = [self tex:MTLPixelFormatRGBA16Float w:W h:R];
+    glowA = [self tex:MTLPixelFormatRGBA16Float w:W / 4 h:R / 4]; glowB = [self tex:MTLPixelFormatRGBA16Float w:W / 4 h:R / 4];
+    whole = R == H ? nil : [self tex:MTLPixelFormatBGRA8Unorm w:W h:R]; wholeCheck = R == H ? nil : [self tex:MTLPixelFormatBGRA8Unorm w:W h:R];
 }
 - (void)pictureLoop {
     pthread_setname_np("picture"); pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -577,38 +720,60 @@ static NSString *const FAVS = @"Favorites";      // the first LUT folder
     while (!quitting) @autoreleasepool {
         if (dispatch_semaphore_wait(mail.bell, dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC))) continue;
         if (dispatch_semaphore_wait(slots, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC))) continue;
-        if (!mail.take(raw[k % 3].contents)) { dispatch_semaphore_signal(slots); continue; }
-        [self recordFrame:raw[k % 3].contents];
-        Params p; NSDictionary<NSString *, id<MTLComputePipelineState>> *pp; id<MTLTexture> l3; id<MTLBuffer> ct; MPSImageGaussianBlur *bl; NSString *ph;
-        { std::lock_guard<std::mutex> l(pmu); p = P; pp = pipes; l3 = lut; ct = curveBuf; bl = blur; ph = photo; photo = nil; } p.frame = k; p.hist = have;
+        int kind = PACKED; if (!mail.take(raw[k % 3].contents, kind)) { dispatch_semaphore_signal(slots); continue; }
+        [self recordFrame:raw[k % 3].contents kind:kind]; const int R = kind == WIDE ? TALL : H, cw = colsOf(kind), ch = rowsOf(kind), beat = is60(kind) ? 2 : 1; if (cw != colsNow || ch != rowsNow) { [self rooms:kind]; have = false; pan = Pan(); finder.forget(); }
+        const double tp = CACurrentMediaTime(); const int turn = viewTurn; const bool fo = following; if (R != H) cutTop = pan.step(fo ? finder.want(tp, R, H) : (R - H) / 2., R - H, tp - panAt, fo); else cutTop = 0; panAt = tp; const float top = cutTop;
+        Params p; NSDictionary<NSString *, id<MTLComputePipelineState>> *pp; id<MTLTexture> l3; id<MTLBuffer> ct; MPSImageGaussianBlur *bl; NSString *ph; int ga, co;
+        { std::lock_guard<std::mutex> l(pmu); p = P; pp = pipes; l3 = lut; ct = curveBuf; bl = blur; ph = photo; photo = nil; ga = gammaNow; co = colourNow; } p.frame = k; p.hist = have; p.w = cw; p.h = ch; id<MTLTexture> fin = R == H ? final_ : whole, chk = R == H ? check : wholeCheck;
         id<MTLTexture> old = hist[(k + 1) & 1], neu = hist[k & 1];
         id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
         [e setBuffer:raw[k % 3] offset:0 atIndex:0]; [e setBytes:&p length:sizeof p atIndex:1]; [e setTexture:mosaic atIndex:0];
-        [self encode:e pipe:pp[@"unpack"] w:W / 16 h:H];
-        [e setBytes:&p length:sizeof p atIndex:0]; [e setTexture:old atIndex:1]; [e setTexture:neu atIndex:2]; [self encode:e pipe:pp[@"denoise"] w:W h:H];
-        [e setTexture:neu atIndex:0]; [e setTexture:log3 atIndex:1]; [self encode:e pipe:pp[@"develop"] w:W h:H];
-        [e setTexture:log3 atIndex:0]; [e setTexture:soft atIndex:1]; [self encode:e pipe:pp[@"clean"] w:W h:H];
-        [e setTexture:soft atIndex:0]; [e setTexture:l3 atIndex:1]; [e setTexture:graded atIndex:2]; [self encode:e pipe:pp[@"finish"] w:W h:H];
+        if (kind == FULLRAW) [self encode:e pipe:fullPipe w:cw h:ch]; else [self encode:e pipe:pp[@"unpack"] w:cw / 16 h:ch];
+        [e setBytes:&p length:sizeof p atIndex:0]; [e setTexture:old atIndex:1]; [e setTexture:neu atIndex:2]; [self encode:e pipe:pp[@"denoise"] w:cw h:ch];
+        [e setTexture:neu atIndex:0]; [e setTexture:log3 atIndex:1]; [self encode:e pipe:pp[@"develop"] w:cw h:ch];
+        [e setTexture:log3 atIndex:0]; [e setTexture:cleaned atIndex:1]; [self encode:e pipe:pp[@"clean"] w:cw h:ch];
+        id<MTLTexture> sensor = neu; p.w = W; p.h = R;
+        if (cleaned != soft) {      // 60: 1792 -> 2016. From here on everything is as always
+            [e setTexture:cleaned atIndex:0]; [e setTexture:soft atIndex:1]; [self encode:e pipe:growPipe w:W h:R]; [e setBytes:&p length:sizeof p atIndex:0];
+            if (p.view >= 4) { [e setTexture:neu atIndex:0]; [e setTexture:rawBig atIndex:1]; [self encode:e pipe:blowPipe w:W h:R]; sensor = rawBig; }
+        }
+        const bool other = !(ga == GA_709 && co == CO_709) && !(ga == GA_SLOG3 && co == CO_CINE);      // those two are made by shaders.metal
+        if (other) { Mode m = modeOf(ga, co); [e setBytes:&m length:sizeof m atIndex:1]; [e setTexture:soft atIndex:0]; [e setTexture:moded atIndex:1]; [self encode:e pipe:modePipe w:W h:R]; }
+        [e setTexture:other ? moded : soft atIndex:0]; [e setTexture:l3 atIndex:1]; [e setTexture:graded atIndex:2]; [self encode:e pipe:pp[@"finish"] w:W h:R];
         if (p.glow > 0) {
-            [e setTexture:graded atIndex:0]; [e setTexture:glowA atIndex:1]; [self encode:e pipe:pp[@"glowpick"] w:W / 4 h:H / 4]; [e endEncoding];
+            [e setTexture:graded atIndex:0]; [e setTexture:glowA atIndex:1]; [self encode:e pipe:pp[@"glowpick"] w:W / 4 h:R / 4]; [e endEncoding];
             [bl encodeToCommandBuffer:cb sourceTexture:glowA destinationTexture:glowB];
             e = [cb computeCommandEncoder]; [e setBytes:&p length:sizeof p atIndex:0];
         }
-        const bool look_ = peekOn && k % 4 == 0 && !peekBusy.exchange(true);      // 7 times a second, only while the Light page is open
-        if (look_) { uint32_t pw = W / PEEK; [e setTexture:graded atIndex:0]; [e setBuffer:peekBuf offset:0 atIndex:1]; [e setBytes:&pw length:4 atIndex:2]; [self encode:e pipe:peekPipe w:W / PEEK h:H / PEEK]; }
-        if (ct) { [e setTexture:graded atIndex:0]; [e setTexture:curved atIndex:1]; [e setBuffer:ct offset:0 atIndex:1]; [self encode:e pipe:curvePipe w:W h:H]; [e setBytes:&p length:sizeof p atIndex:0]; }
-        [e setTexture:ct ? curved : graded atIndex:0]; [e setTexture:glowB atIndex:1]; [e setTexture:final_ atIndex:2]; [self encode:e pipe:pp[@"output"] w:W h:H];
-        if (p.view) { [e setTexture:final_ atIndex:0]; [e setTexture:soft atIndex:1]; [e setTexture:neu atIndex:2]; [e setTexture:check atIndex:3]; [self encode:e pipe:pp[@"inspect"] w:W h:H]; }
+        const bool tiles_ = tilesOn && k % (10 * beat) == 0 && !tilesBusy.exchange(true);      // 3 times a second, only while the Mode page is open: the picture you see now in every mode, small
+        if (tiles_) {
+            const int tw = W / PEEK, th = H / PEEK; uint32_t off = (uint32_t)lround(top); [e setTexture:soft atIndex:0]; [e setTexture:tinyIn atIndex:1]; [e setBytes:&off length:4 atIndex:1]; [self encode:e pipe:shrinkPipe w:tw h:th]; Params s = p; s.w = tw; s.h = th; s.sharp = 0;
+            for (int i = 0; i < NREADY; i++) {
+                int g2 = READY[i].gamma, c2 = READY[i].colour; if (g2 == GA_AUTO) { const bool n = self->autoNormal; g2 = n ? GA_709 : GA_SLOG3; c2 = n ? CO_709 : CO_CINE; } const bool plain = g2 == GA_709 && c2 == CO_709; Mode m = modeOf(g2, c2); s.normal = plain;
+                if (!plain) { [e setBytes:&m length:sizeof m atIndex:1]; [e setTexture:tinyIn atIndex:0]; [e setTexture:tinyMode atIndex:1]; [self encode:e pipe:modePipe w:tw h:th]; }
+                [e setBytes:&s length:sizeof s atIndex:0]; [e setTexture:plain ? tinyIn : tinyMode atIndex:0]; [e setTexture:l3 atIndex:1]; [e setTexture:tinyOut atIndex:2]; [self encode:e pipe:pp[@"finish"] w:tw h:th];
+                [e setTexture:tinyOut atIndex:0]; [e setBuffer:tileBuf offset:(NSUInteger)i * tw * th * 4 atIndex:1]; [self encode:e pipe:tilePipe w:tw h:th];
+            }
+            [e setBytes:&p length:sizeof p atIndex:0];
+        }
+        const bool look_ = peekOn && k % (4 * beat) == 0 && !peekBusy.exchange(true);      // 7 times a second, only while the Light page is open
+        if (look_) { uint32_t pw = W / PEEK, off = (uint32_t)lround(top); [e setTexture:graded atIndex:0]; [e setBuffer:peekBuf offset:0 atIndex:1]; [e setBytes:&pw length:4 atIndex:2]; [e setBytes:&off length:4 atIndex:3]; [self encode:e pipe:peekPipe w:W / PEEK h:H / PEEK]; }
+        const bool see_ = R != H && fo && k % Finder::EVERY == 0 && !finder.busy.exchange(true);      // 6 times a second, only with Follow me
+        if (see_) { uint32_t sw = W / Finder::SMALL; [e setTexture:soft atIndex:0]; [e setBuffer:seeBuf offset:0 atIndex:1]; [e setBytes:&sw length:4 atIndex:2]; [self encode:e pipe:seePipe w:sw h:R / Finder::SMALL]; }
+        if (ct) { [e setTexture:graded atIndex:0]; [e setTexture:curved atIndex:1]; [e setBuffer:ct offset:0 atIndex:1]; [self encode:e pipe:curvePipe w:W h:R]; [e setBytes:&p length:sizeof p atIndex:0]; }
+        [e setTexture:ct ? curved : graded atIndex:0]; [e setTexture:glowB atIndex:1]; [e setTexture:fin atIndex:2]; [self encode:e pipe:pp[@"output"] w:W h:R];
+        if (p.view) { [e setTexture:fin atIndex:0]; [e setTexture:soft atIndex:1]; [e setTexture:sensor atIndex:2]; [e setTexture:chk atIndex:3]; [self encode:e pipe:pp[@"inspect"] w:W h:R]; }
+        if (R != H) { [e setBytes:&top length:4 atIndex:1]; [e setTexture:whole atIndex:0]; [e setTexture:final_ atIndex:1]; [self encode:e pipe:cutPipe w:W h:H]; if (p.view) { [e setTexture:wholeCheck atIndex:0]; [e setTexture:check atIndex:1]; [self encode:e pipe:cutPipe w:W h:H]; } }
         [e endEncoding];
         [syphon publishFrameTexture:final_ onCommandBuffer:cb imageRegion:NSMakeRect(0, 0, W, H) flipped:YES];
         dispatch_semaphore_t sl = slots; double t0 = mail.takenAt;
         [cb addCompletedHandler:^(id<MTLCommandBuffer> b) { self->lagMs = (CACurrentMediaTime() - t0) * 1000; double ms = (b.GPUEndTime - b.GPUStartTime) * 1000; self->gpuMs = ms; self->shown++;
             if (self->slowLeft > 0) { self->slowLeft--; if (b.status == MTLCommandBufferStatusError || ms > 60) if (++self->slowCount == 3) { self->slowLeft = 0; dispatch_async(dispatch_get_main_queue(), ^{ [self tooSlow]; }); } }
-             dispatch_semaphore_signal(sl); if (look_) [self looked]; }];
+             dispatch_semaphore_signal(sl); if (look_) [self looked]; if (tiles_) [self tilesReady]; if (see_) self->finder.look(self->seeBuf.contents, W / Finder::SMALL, R / Finder::SMALL, turn, tp); }];
         [cb commit]; have = true; k++;
         if (ph) { [cb waitUntilCompleted]; [self writePNG:ph from:final_]; }
         if (self.still && (int)k == self.stillAt) { [cb waitUntilCompleted]; [self writePNG:self.still from:p.view ? check : final_]; dispatch_async(dispatch_get_main_queue(), ^{ [NSApp terminate:nil]; }); return; }
-        if (visible && layer) {
+        if (visible && layer && (!is60(kind) || k & 1)) {      // at 60 the window shows every second picture, OBS gets all
             id<CAMetalDrawable> d = [layer nextDrawable];
             if (d) { id<MTLCommandBuffer> c2 = [q commandBuffer]; [scaler encodeToCommandBuffer:c2 sourceTexture:p.view ? check : final_ destinationTexture:d.texture]; [c2 presentDrawable:d]; [c2 commit]; }
         }
@@ -633,19 +798,21 @@ static NSString *const FAVS = @"Favorites";      // the first LUT folder
     homeDir = self.home.UTF8String;
     dev = MTLCreateSystemDefaultDevice(); q = [dev newCommandQueue];
     slowLeft = 0; slowCount = 0;
-    for (int i = 0; i < 3; i++) raw[i] = [dev newBufferWithLength:FRAME options:MTLResourceStorageModeShared];
+    for (int i = 0; i < 3; i++) raw[i] = [dev newBufferWithLength:FULL options:MTLResourceStorageModeShared];
     slots = dispatch_semaphore_create(3); recLeft = 0;
-    mosaic = [self tex:MTLPixelFormatR32Float w:W h:H]; for (int i = 0; i < 2; i++) hist[i] = [self tex:MTLPixelFormatRG32Float w:W h:H];
-    log3 = [self tex:MTLPixelFormatRGBA16Float w:W h:H]; soft = [self tex:MTLPixelFormatRGBA16Float w:W h:H]; graded = [self tex:MTLPixelFormatRGBA16Float w:W h:H];
-    glowA = [self tex:MTLPixelFormatRGBA16Float w:W / 4 h:H / 4]; glowB = [self tex:MTLPixelFormatRGBA16Float w:W / 4 h:H / 4];
-    curved = [self tex:MTLPixelFormatRGBA16Float w:W h:H]; peekBuf = [dev newBufferWithLength:(W / PEEK) * (H / PEEK) * 4 options:MTLResourceStorageModeShared]; peekOn = peekBusy = false; shotsAt = 0; peekTurn = -1;
-    { NSError *ce; id<MTLLibrary> l = [dev newLibraryWithSource:CURVE_CODE options:nil error:&ce]; curvePipe = [dev newComputePipelineStateWithFunction:[l newFunctionWithName:@"curve"] error:&ce]; peekPipe = [dev newComputePipelineStateWithFunction:[l newFunctionWithName:@"peek"] error:&ce]; if (!curvePipe || !peekPipe) { say("curve code: %s", ce.localizedDescription.UTF8String); exit(1); } }
+    [self rooms:PACKED]; panAt = 0; following = false; cutTop = 0; ppShown = 0; for (int i = 0; i < PP_N; i++) ppNow[i] = ppWant[i] = PP_NONE;
+    seeBuf = [dev newBufferWithLength:(W / Finder::SMALL) * (TALL / Finder::SMALL) * 4 options:MTLResourceStorageModeShared]; peekBuf = [dev newBufferWithLength:(W / PEEK) * (H / PEEK) * 4 options:MTLResourceStorageModeShared]; peekOn = peekBusy = false; shotsAt = 0; peekTurn = -1;
+    { NSError *ce; id<MTLLibrary> l = [dev newLibraryWithSource:CURVE_CODE options:nil error:&ce]; curvePipe = [dev newComputePipelineStateWithFunction:[l newFunctionWithName:@"curve"] error:&ce]; peekPipe = [dev newComputePipelineStateWithFunction:[l newFunctionWithName:@"peek"] error:&ce]; fullPipe = [dev newComputePipelineStateWithFunction:[l newFunctionWithName:@"unpackFull"] error:&ce]; seePipe = [dev newComputePipelineStateWithFunction:[l newFunctionWithName:@"see"] error:&ce]; cutPipe = [dev newComputePipelineStateWithFunction:[l newFunctionWithName:@"cut"] error:&ce]; growPipe = [dev newComputePipelineStateWithFunction:[l newFunctionWithName:@"grow"] error:&ce]; blowPipe = [dev newComputePipelineStateWithFunction:[l newFunctionWithName:@"blow"] error:&ce]; modePipe = [dev newComputePipelineStateWithFunction:[l newFunctionWithName:@"picturemode"] error:&ce]; shrinkPipe = [dev newComputePipelineStateWithFunction:[l newFunctionWithName:@"shrink"] error:&ce]; tilePipe = [dev newComputePipelineStateWithFunction:[l newFunctionWithName:@"tile"] error:&ce]; if (!modePipe || !shrinkPipe || !tilePipe || !curvePipe || !peekPipe || !fullPipe || !seePipe || !cutPipe || !growPipe || !blowPipe) { say("curve code: %s", ce.localizedDescription.UTF8String); exit(1); } }
+    tinyIn = [self tex:MTLPixelFormatRGBA16Float w:W / PEEK h:H / PEEK]; tinyMode = [self tex:MTLPixelFormatRGBA16Float w:W / PEEK h:H / PEEK]; tinyOut = [self tex:MTLPixelFormatRGBA16Float w:W / PEEK h:H / PEEK]; tileBuf = [dev newBufferWithLength:(W / PEEK) * (H / PEEK) * 4 * NREADY options:MTLResourceStorageModeShared]; tilesOn = tilesBusy = false;
     final_ = [self tex:MTLPixelFormatBGRA8Unorm w:W h:H]; check = [self tex:MTLPixelFormatBGRA8Unorm w:W h:H]; scaler = [[MPSImageBilinearScale alloc] initWithDevice:dev];
 
-    set = [NSMutableDictionary dictionaryWithDictionary:@{@"lut": @"", @"look": @1, @"lutOn": @NO, @"normal": @YES, @"turn": @90, @"view": @0, @"grid": @YES, @"page": @0, @"param": @"iso"}];
+    set = [NSMutableDictionary dictionaryWithDictionary:@{@"lut": @"", @"look": @1, @"lutOn": @NO, @"normal": @YES, @"gamma": @0, @"gamut": @0, @"turn": @90, @"view": @0, @"grid": @YES, @"page": @0, @"param": @"iso", @"rawFull": @NO, @"wide": @NO, @"sixty": @NO, @"noCable": @YES, @"recordFor60": @NO, @"follow": @NO, @"focusWay": @0, @"buffer": @0, @"buffer60": @8, @"bufferWait": @(WAITLINE), @"celsius": @NO}];
     for (auto &k : KNOBS) set[k.key] = @(k.def);
     NSData *js = [NSData dataWithContentsOfFile:self.settingsPath];
     if (js) { NSDictionary *d = [NSJSONSerialization JSONObjectWithData:js options:0 error:nil]; if ([d isKindOfClass:NSDictionary.class]) [set addEntriesFromDictionary:d]; }
+    if (![set[@"bufferWait"] isKindOfClass:NSNumber.class]) set[@"bufferWait"] = @(WAITLINE);
+    if (![set[@"buffer60"] isKindOfClass:NSNumber.class]) set[@"buffer60"] = @8;      // 133 ms: in real runs only 1 picture in 1000 came later than that
+         for (NSString *k in @[@"buffer", @"celsius", @"wide", @"sixty", @"recordFor60", @"follow", @"focusWay"]) if (![set[k] isKindOfClass:NSNumber.class]) set[k] = @0; mail.depth = MIN((int)Mail::MOST, MAX(0, [set[@"buffer"] intValue])); if (![set[@"rawFull"] isKindOfClass:NSNumber.class]) set[@"rawFull"] = @NO; if (![set[@"noCable"] isKindOfClass:NSNumber.class]) set[@"noCable"] = @YES; freeOk = [set[@"noCable"] boolValue]; recordOk = [set[@"recordFor60"] boolValue]; if (recordOk) set[@"sixty"] = @NO;      /* never press the record button at a start */ wantKind = [set[@"wide"] boolValue] ? WIDE : [set[@"rawFull"] boolValue] ? FULLRAW : [set[@"sixty"] boolValue] ? FAST : PACKED; following = [set[@"follow"] boolValue] && wantKind == WIDE; focusWay = getenv("RAWCAM_FAKE") ? 3 : [set[@"focusWay"] intValue]; viewTurn = [set[@"turn"] intValue];
     curves = curveRead(set[@"curve"]); set[@"curve"] = curveSave(curves);
     set[@"view"] = @([NSProcessInfo.processInfo.environment[@"RAWCAM_VIEW"] intValue]);
     memset(&P, 0, sizeof P); P.w = W; P.h = H; int size; lut = [self readLUT:[set[@"lut"] isKindOfClass:NSString.class] ? set[@"lut"] : @"" size:&size];
@@ -710,7 +877,7 @@ static NSString *const FAVS = @"Favorites";      // the first LUT folder
     int size = 0; id<MTLTexture> t = [self readLUT:path size:&size];
     if (!t) { say("cannot read LUT %s", path.UTF8String); NSBeep(); return; }
     { std::lock_guard<std::mutex> l(pmu); lut = t; }
-    set[@"lut"] = path; set[@"lutOn"] = @YES; set[@"normal"] = @(![self wantsFlat:path]); [self changed];
+    set[@"lut"] = path; set[@"lutOn"] = @YES; set[@"normal"] = @(![self wantsFlat:path]); set[@"gamma"] = @0; [self changed];
 }
 - (void)lutFile:(id)x {
     NSOpenPanel *o = [NSOpenPanel openPanel]; o.allowedFileTypes = @[@"cube"]; o.allowsMultipleSelection = o.canChooseDirectories = YES; o.message = @"Pick .cube LUTs, or a whole folder"; o.prompt = @"Add";
@@ -737,7 +904,7 @@ static bool isNormal(const Knob &k, double v) { return fabs(v - k.def) < k.step 
 - (bool)manualFocus { return [self camValue:FOCUS] == 1; }
 - (bool)tall { return screen.turn % 180 != 0; }
 - (NSArray<NSString *> *)knobsOf:(int)g { NSMutableArray *a = [NSMutableArray new]; for (auto &k : KNOBS) if (k.group == g) [a addObject:k.key]; return a; }
-- (NSArray<NSString *> *)pageModes:(int)p { return p == 0 ? @[@"iso", @"shutter", @"fstop", @"kelvin", @"focus"] : p == 1 ? @[@"g0", @"g1", @"g2", @"g3"] : p == 2 ? (editing == 1 ? @[@"done", @"newFolder", @"file", @"resetPlan"] : editing == 2 ? ([editId isEqual:FAVS] || [editId isEqual:BIN] ? @[@"back"] : @[@"back", @"rename", @"move", @"drop"]) : @[@"lutOn", @"mine", @"editLuts", @"base"]) : p == 3 ? @[@"save", @"reset"] : @[@"edit", @"record", @"delay", @"report", @"files"]; }
+- (NSArray<NSString *> *)pageModes:(int)p { return p == 0 ? @[@"iso", @"shutter", @"fstop", @"kelvin", @"focus"] : p == 1 ? @[@"g0", @"g1", @"g2", @"g3", @"g4"] : p == 2 ? (editing == 1 ? @[@"done", @"newFolder", @"file", @"resetPlan"] : editing == 2 ? ([editId isEqual:FAVS] || [editId isEqual:BIN] ? @[@"back"] : @[@"back", @"rename", @"move", @"drop"]) : @[@"lutOn", @"mine", @"editLuts", @"base"]) : p == 3 ? @[@"save", @"reset"] : @[@"edit", @"record", @"delay", @"report", @"files"]; }
 
 - (void)buildWindow {
     bool test = NSProcessInfo.processInfo.environment[@"RAWCAM_TEST"] != nil; __weak App *me = self; NSRect f0 = NSMakeRect(0, 0, 1040, 900);
@@ -753,7 +920,8 @@ static bool isNormal(const Knob &k, double v) { return fabs(v - k.def) < k.step 
     turnBtn = [Tap look:T_ROUND icon:@"rotate" title:@"Turn the picture in this window a quarter to the left" act:^{ [me quarterLeft]; }];
     photoBtn = [Tap look:T_ROUND icon:@"photo" title:@"Save a photo" act:^{ [me takePhoto:nil]; }]; panelBtn = [Tap look:T_ROUND icon:@"sliders" title:@"Hide or show the controls" act:^{ [me panelSwitch]; }];
     shape = [[Segments alloc] initWithTitles:@[@"9:16", @"16:9"]]; shape.back = rgb(0x141210, .55); shape.toolTip = @"Shape of the picture in this window. Each one keeps its own window size."; shape.index = [self tall] ? 0 : 1; shape.picked = ^(NSInteger i) { [me setTurn:i ? 0 : 90]; };
-    for (Tap *t in @[eyeBtn, gridBtn, turnBtn, photoBtn, panelBtn]) { t.glass = YES; [root addSubview:t]; } [root addSubview:shape]; [screen addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect owner:self userInfo:nil]];
+    followBtn = [Tap look:T_ROUND icon:@"follow" title:@"Follow me: the picture moves with you. The first time it stands still for about 2 seconds" act:^{ [me followSwitch]; }]; followBtn.on = following; screen.clicked = ^bool(double x, double y) { return [me focusAtX:x y:y]; };
+    for (Tap *t in @[eyeBtn, gridBtn, turnBtn, photoBtn, panelBtn, followBtn]) { t.glass = YES; [root addSubview:t]; } [root addSubview:shape]; gauge = [Gauge new]; gauge.tapped = ^{ App *s = me; if (!s) return; s->set[@"celsius"] = @(![s->set[@"celsius"] boolValue]); [s saveSoon]; [s drawGauge]; }; [root addSubview:gauge]; [screen addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect owner:self userInfo:nil]];
 
     panel = [Board new]; panel.wantsLayer = YES; panel.layer.masksToBounds = YES; glassy = [CAGradientLayer layer]; glassy.colors = @[(id)rgb(0x35302A).CGColor, (id)rgb(0x2B2622).CGColor]; glassy.startPoint = CGPointMake(.2, 0); glassy.endPoint = CGPointMake(.8, 1); [panel.layer insertSublayer:glassy atIndex:0]; [root addSubview:panel];
     wheel = [Wheel new]; [panel addSubview:wheel]; wheel.moved = ^(double p, bool done) { [me dialled:p done:done]; }; rollK = 1; wheel.rolling = ^(double k) { App *s = me; if (s) { s->rollK = k; [s drawNumber]; } };
@@ -766,7 +934,7 @@ static bool isNormal(const Knob &k, double v) { return fabs(v - k.def) < k.step 
 
     // the big round buttons: four in a row, the same place on every page
     modes = [NSMutableDictionary new]; [self mode:@"iso" title:@"ISO" icon:@"gauge" act:nil]; [self mode:@"shutter" title:@"Shutter" icon:@"clock" act:nil]; [self mode:@"fstop" title:@"F-stop" icon:@"iris" act:nil]; [self mode:@"kelvin" title:@"Warmth" icon:@"flame" act:nil]; [self mode:@"focus" title:@"Focus" icon:@"scan" act:nil];
-    NSArray *gt = @[@"Light", @"Color", @"Noise", @"Glow"], *gi = @[@"sun", @"drop", @"spark", @"bulb"]; for (int g = 0; g < 4; g++) [self mode:[NSString stringWithFormat:@"g%d", g] title:gt[g] icon:gi[g] act:^{ [me showGroup:g]; }];
+    NSArray *gt = @[@"Light", @"Color", @"Noise", @"Glow"], *gi = @[@"sun", @"drop", @"spark", @"bulb"]; for (int g = 0; g < 4; g++) [self mode:[NSString stringWithFormat:@"g%d", g] title:gt[g] icon:gi[g] act:^{ [me showGroup:g]; }]; [self mode:@"g4" title:@"Mode" icon:@"camera" act:^{ [me showGroup:4]; }]; modes[@"g4"].toolTip = @"Picture modes like PP5 to PP10 in the camera, but for the RAW picture";
     [self mode:@"lutOn" title:@"LUT on" icon:@"toggle" act:^{ [me lutSwitch]; }]; [self mode:@"mine" title:@"My LUT" icon:@"home" act:^{ App *s = me; if (NSApp.currentEvent.modifierFlags & NSEventModifierFlagOption || ![s mine].length) [s keepMine]; else [s myLUT:nil]; }]; modes[@"mine"].toolTip = @"Back to your own LUT. Hold Option and click: the LUT you see now becomes My LUT"; [self mode:@"editLuts" title:@"Edit" icon:@"pencil" act:^{ [me edit:1 folder:nil]; }]; modes[@"editLuts"].toolTip = @"Sort, rename, hide and add folders";
     [self mode:@"done" title:@"Done" icon:@"check" act:^{ [me edit:0 folder:nil]; }]; [self mode:@"newFolder" title:@"New folder" icon:@"plus" act:^{ [me newFolder:nil]; }]; [self mode:@"file" title:@"Add LUTs" icon:@"folder" act:^{ [me lutFile:nil]; }]; modes[@"file"].toolTip = @"Pick .cube files or a whole folder from your Mac"; [self mode:@"resetPlan" title:@"Reset" icon:@"refresh" act:^{ [me resetPlan]; }];
     [self mode:@"back" title:@"Back" icon:@"back" act:^{ [me edit:1 folder:nil]; }]; [self mode:@"rename" title:@"Rename" icon:@"pencil" act:^{ [me renameFolder]; }]; [self mode:@"move" title:@"Move to" icon:@"folder" act:^{ [me moveMenu]; }]; [self mode:@"drop" title:@"Remove" icon:@"trash" act:^{ App *s = me; if (s->pickedLuts.count) [s dropLuts]; else [s dropFolder:s->editId]; }]; modes[@"drop"].toolTip = @"Takes it out of this list. The files on your Mac stay.";
@@ -774,10 +942,15 @@ static bool isNormal(const Knob &k, double v) { return fabs(v - k.def) < k.step 
     [self mode:@"save" title:@"Save look" icon:@"plus" act:^{ [me saveLook:nil]; }]; [self mode:@"reset" title:@"Reset all" icon:@"refresh" act:^{ [me reset:nil]; }];
     [self mode:@"edit" title:@"Edit code" icon:@"code" act:^{ [me editCode:nil]; }]; modes[@"edit"].toolTip = @"The code of the picture. Save = you see it at once."; [self mode:@"record" title:@"Record" icon:@"camera" act:^{ [me recordRaw:nil]; }]; modes[@"record"].toolTip = @"5 seconds of RAW, 340 MB, into rawcam/clips"; [self mode:@"delay" title:@"Fix delay" icon:@"clock" act:^{ [me realign:nil]; }]; [self mode:@"report" title:@"Report" icon:@"note" act:^{ [me copyReport:nil]; }]; modes[@"report"].toolTip = @"Copies all numbers and settings, ready to paste"; [self mode:@"files" title:@"Files" icon:@"folder" act:^{ [me openFolder:nil]; }];
     for (NSString *k in @[@"lutOn", @"mine", @"record", @"done"]) modes[k].toggle = YES; modes[@"done"].on = YES; editHint = [self label]; editHint.hidden = YES; pickedLuts = [NSMutableSet new];
+    quality = [[Segments alloc] initWithTitles:@[@"Compressed", @"Full", @"Wide", @"60 fps"]]; quality.toolTip = @"Full = every sensor pixel unpacked, 12 bit. Twice the data on the cable.\nWide = compressed, with more room left and right for Follow me.\n60 fps = twice as many pictures, the whole picture, nothing is recorded.\nThe picture stands still for about 2 seconds while it switches."; quality.index = wantKind; quality.picked = ^(NSInteger i) { [me rawKind:(int)i]; }; [panel addSubview:quality]; qualityName = [self label]; qualityNote = [self label];
+    freeSwitch = [[Segments alloc] initWithTitles:@[@"Off", @"On"]]; freeSwitch.toolTip = @"On = 60 fps works with the USB cable alone.\nOff = 60 fps only while the HDMI cable is plugged into the camera too."; freeSwitch.index = freeOk; freeSwitch.picked = ^(NSInteger i) { [me freeKind:i == 1]; }; [panel addSubview:freeSwitch]; freeName = [self label]; freeName.toolTip = freeSwitch.toolTip;
+    // latency: like the buffer size in a music program. The mark on the bar is the advised setting
+    line = [Slide new]; line.key = @"buffer"; line.name = @"Latency"; line.lo = 0; line.hi = Mail::MOST; line.step = 1; line.def = 0; line.small = line.marked = true; line.value = [set[@"buffer"] intValue]; line.toolTip = @"Lets every picture wait a little, so late pictures do not make the video stumble. 0 = straight through. The mark is the advised setting for your cable right now.";
+    line.show = ^NSString *(double v) { return [NSString stringWithFormat:@"%.0f ms", v * mail.period * 1000]; }; line.moved = ^(double v) { [me latency:(int)lround(v)]; }; [panel addSubview:line]; lineNote = [self label];
     list = [Roll new]; list.drawsBackground = NO; list.hasVerticalScroller = YES; list.autohidesScrollers = YES; list.scrollerStyle = NSScrollerStyleOverlay; [panel addSubview:list]; if (!devInfo) devInfo = @"";
     grip = [Grip new]; grip.dragged = ^(double dx, bool start) { [me gripped:dx start:start]; }; grip.reset = ^{ [me panelTo:PANEL]; }; [root addSubview:grip];
 
-    [self findFolders]; param = @"iso"; page = -1; group = MIN(3, MAX(0, [set[@"group"] intValue])); [self placeWindow:NO]; win.delegate = self; [self showPage:MIN(4, MAX(0, [set[@"page"] intValue])) param:set[@"param"]];
+    [self findFolders]; param = @"iso"; page = -1; group = MIN(4, MAX(0, [set[@"group"] intValue])); [self placeWindow:NO]; win.delegate = self; [self showPage:MIN(4, MAX(0, [set[@"page"] intValue])) param:set[@"param"]];
     [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *e) {
         App *s = me; if (!s || e.window != s->win || [s->win.firstResponder isKindOfClass:NSText.class] || (e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl))) return e; int k = e.keyCode, d = k == 126 || k == 124 ? 1 : k == 125 || k == 123 ? -1 : 0; if (k == 53 && s->editing) { [s edit:s->editing - 1 folder:nil]; return (NSEvent *)nil; } if (s->editing || !d || (s->page != 0 && s->page != 2)) return e; if (s->page == 2) [s nextLUT:k == 126 || k == 123 ? -1 : 1]; else [s step:d]; return (NSEvent *)nil; }];
     if (test) { if (![self keepsFrames]) [win setFrameOrigin:NSMakePoint(-6000, 100)]; [win orderBack:nil]; } else [win orderFront:nil]; visible = true;
@@ -787,7 +960,20 @@ static bool isNormal(const Knob &k, double v) { return fabs(v - k.def) < k.step 
 - (NSTextField *)labelIn:(NSView *)v { NSTextField *t = [NSTextField labelWithString:@""]; t.textColor = white(1); t.lineBreakMode = NSLineBreakByTruncatingTail; [v addSubview:t]; return t; }
 - (void)mouseEntered:(NSEvent *)e { [self buttons:1]; }
 - (void)mouseExited:(NSEvent *)e { if (![self testing]) [self buttons:0]; }
-- (void)buttons:(CGFloat)a { [NSAnimationContext runAnimationGroup:^(NSAnimationContext *c) { c.duration = a ? .15 : .5; for (NSView *v in @[self->eyeBtn, self->gridBtn, self->turnBtn, self->photoBtn, self->panelBtn, self->shape]) v.animator.alphaValue = a || (v == self->panelBtn && self->panel.hidden) ? 1 : 0; }]; }
+- (void)buttons:(CGFloat)a { [NSAnimationContext runAnimationGroup:^(NSAnimationContext *c) { c.duration = a ? .15 : .5; for (NSView *v in @[self->eyeBtn, self->gridBtn, self->followBtn, self->turnBtn, self->photoBtn, self->panelBtn, self->shape, self->gauge]) v.animator.alphaValue = a || (v == self->panelBtn && self->panel.hidden) || (v == self->gauge && self->gauge.heat) ? 1 : 0; }]; }
+// Small glass pill at the bottom of the picture: camera body, battery, how long it runs. White = fine, amber = warm, red = too hot (limits of the
+// plugin: body 50 / 60, battery 45 / 55 degrees C). Goes away with the other buttons, but stays when something is warm.
+- (void)drawGauge {
+    const int b = bodyC10, c = cellC10; const bool cel = [set[@"celsius"] boolValue]; if (b < 0 && c < 0) { if (gauge.items.count) { gauge.items = @[]; gauge.heat = 0; [self placeGauge]; } return; }
+    auto deg = [&](int v) { return [NSString stringWithFormat:@"%.0f°", cel ? v / 10. : v * .18 + 32]; }; auto hot = [](int v, int warm, int red) { return v >= red ? 2 : v >= warm ? 1 : 0; }; NSMutableArray *a = [NSMutableArray new]; int h1 = hot(b, 500, 600), h2 = hot(c, 450, 550), was = gauge.heat;
+    if (b >= 0) [a addObject:@[@"thermo", deg(b), @(h1)]]; if (c >= 0) [a addObject:@[@"battery", deg(c), @(h2)]];
+    if (double s = liveSince) { int m = (int)((now() - s) / 60); [a addObject:@[@"clock", [NSString stringWithFormat:@"%d:%02d", m / 60, m % 60], @0]]; }
+    if ([a isEqual:gauge.items]) return; gauge.items = a; gauge.heat = MAX(h1, h2); gauge.toolTip = [NSString stringWithFormat:@"Camera body %@, battery %@. White is fine, amber is warm, red is too hot. The body number can be 2 to 3 °C off.\nThe clock is how long the picture runs. Click: °C or °F", b < 0 ? @"-" : deg(b), c < 0 ? @"-" : deg(c)];
+    if (gauge.heat && !was) gauge.animator.alphaValue = 1; [self placeGauge];
+}
+- (void)placeGauge {      // in the middle between the shape switch and the round buttons. No room: the last part goes first
+    const CGFloat l = NSMaxX(shape.frame) + 8, r = followBtn.frame.origin.x - 8, y = shape.frame.origin.y; CGFloat w = [gauge fit:r - l]; gauge.hidden = w < 1; const CGFloat fw = eyeBtn.frame.origin.x + 102; gauge.frame = NSMakeRect(round(fmax(l, fmin((fw - w) / 2, r - w))), y, w, 36); gauge.needsDisplay = YES;
+}
 - (void)set:(NSTextField *)t text:(NSString *)s font:(NSFont *)f color:(NSColor *)c kern:(CGFloat)k { NSMutableParagraphStyle *p = [NSMutableParagraphStyle new]; p.lineBreakMode = NSLineBreakByTruncatingTail; t.attributedStringValue = [[NSAttributedString alloc] initWithString:s attributes:@{NSFontAttributeName: f, NSForegroundColorAttributeName: c, NSKernAttributeName: @(k), NSParagraphStyleAttributeName: p}]; }
 
 // ---- window size: 9:16 and 16:9 each keep their own size and their own panel width
@@ -823,7 +1009,7 @@ static bool isNormal(const Knob &k, double v) { return fabs(v - k.def) < k.step 
 - (void)windowDidMove:(NSNotification *)n { if (!turning && !win.inLiveResize) [self keepFrame]; }
 - (void)windowDidResize:(NSNotification *)n { [self arrange]; }
 - (void)setTurn:(int)t {
-    bool was = [self tall]; if ((t % 180 != 0) == was && t % 180 == screen.turn % 180 && t == screen.turn) return; if ((t % 180 != 0) != was) [self keepFrame]; set[@"turn"] = @(t); screen.turn = t; [screen setNeedsLayout:YES]; shape.index = [self tall] ? 0 : 1; if ([self tall] != was) { turning = true; [self placeWindow:YES]; turning = false; } [self arrange]; [self saveSoon];
+    bool was = [self tall]; if ((t % 180 != 0) == was && t % 180 == screen.turn % 180 && t == screen.turn) return; if ((t % 180 != 0) != was) [self keepFrame]; set[@"turn"] = @(t); screen.turn = t; viewTurn = t; finder.forget(); [screen setNeedsLayout:YES]; shape.index = [self tall] ? 0 : 1; if ([self tall] != was) { turning = true; [self placeWindow:YES]; turning = false; } [self arrange]; [self saveSoon];
 }
 - (NSString *)wideKey { return [self tall] ? @"panelTall" : @"panelWide"; }
 - (double)panelWide { double v = [set[[self wideKey]] doubleValue]; return v < PANELMIN ? PANEL : v; }
@@ -836,11 +1022,47 @@ static bool isNormal(const Knob &k, double v) { return fabs(v - k.def) < k.step 
 - (void)showPage:(int)p param:(NSString *)key {
     if (p < 0) p = page; bool newPage = p != page; if (editing) { [self nameDone:YES]; editing = 0; editHint.hidden = YES; } if (camTimer) [camTimer fire]; if (p == 0 && key && [[self pageModes:0] containsObject:key]) param = key; page = p; tabs.index = p; set[@"page"] = @(p); set[@"param"] = param; [self saveSoon];
     NSArray *mine = [self pageModes:p]; for (NSString *k in modes) modes[k].hidden = ![mine containsObject:k];
-    if (p == 0) for (NSString *k in mine) modes[k].on = [k isEqual:param]; reel.hidden = p != 0; number.hidden = YES; strip.hidden = p != 0 || ![param isEqual:@"focus"]; rule.hidden = p != 0 || !strip.hidden; folderStrip.hidden = strength.hidden = p != 2; list.hidden = p == 0; numbers.hidden = p != 4; if (p != 1) peekOn = false;
+    if (p == 0) for (NSString *k in mine) modes[k].on = [k isEqual:param]; reel.hidden = p != 0; number.hidden = YES; strip.hidden = p != 0 || ![param isEqual:@"focus"]; rule.hidden = p != 0 || !strip.hidden; folderStrip.hidden = strength.hidden = p != 2; list.hidden = p == 0; numbers.hidden = quality.hidden = qualityName.hidden = qualityNote.hidden = freeSwitch.hidden = freeName.hidden = line.hidden = lineNote.hidden = p != 4; if (p != 1) peekOn = ppOpen = tilesOn = false;
     if (newPage) rollK = p ? 1 : 0; if (p == 0) [self loadParam]; else { wheel.hidden = minus.hidden = plus.hidden = YES; [self arrange]; if (p == 1) [self showGroup:group]; if (p == 2) [self followLUT]; if (p == 3) [self fillLooks]; if (p == 4) [self fillAdjusters]; }
     [self pageTitle]; if (p == 0 && newPage) [wheel rollIn];
 }
-- (void)showGroup:(int)g { group = g; set[@"group"] = @(g); [self saveSoon]; for (int i = 0; i < 4; i++) modes[[NSString stringWithFormat:@"g%d", i]].on = i == g; [self pageTitle]; if (g == 0) [self fillLight]; else [self fillSlides:[self knobsOf:g] small:false]; }
+- (void)showGroup:(int)g { group = g; ppOpen = g == 4 && ppThere; set[@"group"] = @(g); [self saveSoon]; for (int i = 0; i < 5; i++) modes[[NSString stringWithFormat:@"g%d", i]].on = i == g; [self pageTitle]; if (g == 0) [self fillLight]; else if (g == 4) [self fillProfile]; else [self fillSlides:[self knobsOf:g] small:false]; }
+
+// ---- the picture profile inside the camera (our own plugin, REMOTE). Numbers of the camera's firmware; what is not here is not known yet
+struct ProfileValue { int id; NSString *title; int lo, hi; bool turn; };
+static const ProfileValue PROFILE[] = {{356, @"Saturation", -32, 32}, {357, @"Color phase", -7, 7, true}, {367, @"Red depth", -7, 7}, {368, @"Green depth", -7, 7}, {369, @"Blue depth", -7, 7}, {370, @"Cyan depth", -7, 7}, {371, @"Magenta depth", -7, 7}, {372, @"Yellow depth", -7, 7}};
+static NSArray<NSString *> *const GAMMAS = @[@"Normal", @"Cine1", @"Cine2", @"S-Log2", @"S-Log3", @"HLG"], *const COLOURS = @[@"Normal", @"S-Gamut3.Cine", @"S-Gamut", @"BT.2020"];
+- (NSString *)profileName { int64_t n = camNow[PP]; return n > 0 ? [NSString stringWithFormat:@"PP%lld", n] : @"PP"; }
+// ---- the Mode page: PP5 to PP10 for the RAW picture. The camera's own profile does nothing for RAW, so RawCam makes these pictures itself
+- (int)readyNow { const int g = [set[@"gamma"] intValue], c = [set[@"gamut"] intValue]; for (int i = 0; i < NREADY; i++) if (READY[i].gamma == g && (!g || READY[i].colour == c)) return i; return -1; }
+- (NSString *)readyName:(int)i { return READY[i].pp ? [NSString stringWithFormat:@"PP%d %@", READY[i].pp, READY[i].name] : READY[i].name; }
+- (NSString *)modeName { const int i = [self readyNow]; if (i == 0) return [set[@"normal"] boolValue] ? @"Auto, normal" : @"Auto, S-Log3"; if (i > 0) return [self readyName:i]; return [NSString stringWithFormat:@"%@, %@ colors", GAMMAS[[set[@"gamma"] intValue] - 1], [set[@"gamut"] intValue] ? COLOURS[[set[@"gamut"] intValue]] : @"normal"]; }
+- (void)takeMode:(int)g colour:(int)c {      // -1 = leave it. A step away from Auto keeps what Auto shows now
+    if (![set[@"gamma"] intValue] && (g < 0 || c < 0) && g != 0) { const bool n = [set[@"normal"] boolValue]; set[@"gamma"] = @(n ? GA_709 : GA_SLOG3); set[@"gamut"] = @(n ? CO_709 : CO_CINE); }
+    if (g >= 0) set[@"gamma"] = @(g); if (c >= 0) set[@"gamut"] = @(c); [self changed]; [self pageTitle]; [self drawModes];
+}
+- (void)drawTiles {
+    autoNormal = [set[@"normal"] boolValue]; if (!modeBoard) return; const int i = [self readyNow]; for (int k = 0; k < NREADY; k++) tiles[k].on = k == i; const bool a = i == 0, n = autoNormal; gammaPick.index = a ? (n ? 0 : 4) : [set[@"gamma"] intValue] - 1; colourPick.index = a ? (n ? 0 : 1) : [set[@"gamut"] intValue];
+    modeNote.stringValue = a ? @"Fits your LUT by itself" : [set[@"lutOn"] boolValue] ? @"Your LUT sits on top of this" : @"No LUT on top";
+}
+- (void)arrangeModes:(CGFloat)lw height:(CGFloat)lh {      // tiles on top, gamma and color under them, then the camera's own values when they can be reached
+    const CGFloat x = 12, w = lw - 24, rest = 2 * 66 + 34, th = fmin(ppThere ? 118 : 156, fmax(56, floor((lh - rest) / 2) - 6)), tw = floor((w + 6) / 4); CGFloat y = 0; for (int i = 0; i < NREADY; i++) tiles[i].frame = NSMakeRect(x - 2 + (i % 4) * tw, y + (i / 4) * (th + 4), tw - 2, th); y += 2 * (th + 4) + 4;
+    modeNote.frame = NSMakeRect(x, y, w, 18); y += 28; for (auto [t, s] : {std::pair<NSTextField *, Segments *>{gammaName, gammaPick}, {colourName, colourPick}}) { t.frame = NSMakeRect(x, y, w, 18); [s fill:w]; [s setFrameOrigin:NSMakePoint(x, y + 22)]; y += 68; }
+    for (NSView *v in modeBoard.subviews) if ([v.identifier isEqual:@"note"]) { v.frame = NSMakeRect(x, y + 14, w, 38); y += 64; } for (Slide *s in slides) { s.frame = NSMakeRect(x, y, w, 65); y += 72; } modeBoard.frame = NSMakeRect(0, 0, lw, fmax(y, lh));
+}
+- (void)fillProfile {
+    __weak App *me = self; Board *b = [Board new]; modeBoard = b; slides = [NSMutableArray new]; tiles = [NSMutableArray new]; autoNormal = [set[@"normal"] boolValue];
+    for (int i = 0; i < NREADY; i++) { Shot *s = [Shot new]; s.inside = YES; s.name = [self readyName:i]; s.act = ^{ [me takeMode:READY[i].gamma colour:READY[i].gamma ? READY[i].colour : -1]; }; [b addSubview:s]; [tiles addObject:s]; }
+    gammaPick = [[Segments alloc] initWithTitles:GAMMAS]; gammaPick.picked = ^(NSInteger i) { [me takeMode:(int)i + 1 colour:-1]; }; colourPick = [[Segments alloc] initWithTitles:COLOURS]; colourPick.picked = ^(NSInteger i) { [me takeMode:-1 colour:(int)i]; }; [b addSubview:gammaPick]; [b addSubview:colourPick];
+    gammaName = [self labelIn:b]; colourName = [self labelIn:b]; modeNote = [self labelIn:b]; modeNote.font = manrope(600, 13); modeNote.textColor = white(.45); [self set:gammaName text:@"Gamma" font:manrope(700, 15) color:white(1) kern:0]; [self set:colourName text:@"Color mode" font:manrope(700, 15) color:white(1) kern:0];
+    if (!ppThere) { list.documentView = b; [self arrange]; [b scrollPoint:NSZeroPoint]; return; }
+    NSTextField *t = [NSTextField labelWithString:[NSString stringWithFormat:@"In the camera now: %@. These only change HDMI and card recordings.", [self profileName]]]; t.identifier = @"note"; t.font = manrope(600, 13); t.textColor = white(.45); t.maximumNumberOfLines = 2; t.lineBreakMode = NSLineBreakByWordWrapping; [b addSubview:t];
+    for (auto &p : PROFILE) { Slide *s = [Slide new]; const int k = p.id - PP_FIRST; s.key = [NSString stringWithFormat:@"pp%d", p.id]; s.name = p.title; s.lo = p.lo; s.hi = p.hi; s.def = 0; s.step = 1; s.both = true; s.toolTip = @"Double-click = 0"; if (p.turn) s.rail = @[rgb(0xFF5FAA), rgb(0xFF962D), rgb(0xA8D13A)]; s.show = ^NSString *(double v) { return ppNow[k] == PP_NONE ? @"–" : [NSString stringWithFormat:v ? @"%+.0f" : @"%.0f", v]; }; s.moved = ^(double v) { ppWant[k] = (int)lround(v); }; s.value = ppNow[k] == PP_NONE ? 0 : ppNow[k].load(); [b addSubview:s]; [slides addObject:s]; }
+    list.documentView = b; [self arrange];
+}
+- (void)followProfile {      // what the camera says now
+    for (Slide *s in slides) if ([s.key hasPrefix:@"pp"]) { int k = [s.key substringFromIndex:2].intValue - PP_FIRST; if (ppWant[k] == PP_NONE && !s.busy) { const bool on = ppNow[k] != PP_NONE; s.alphaValue = on ? 1 : .4; if (on) s.value = ppNow[k]; } }
+}
 
 // ---- the Light page
 - (void)fillLight {
@@ -900,8 +1122,8 @@ static bool isNormal(const Knob &k, double v) { return fabs(v - k.def) < k.step 
 - (void)arrange {
     if (!panel || page < 0) return; const CGFloat W0 = root.bounds.size.width, H0 = root.bounds.size.height, pad = 24; bool off = [set[@"panelOff"] boolValue]; const CGFloat pw = off ? 0 : fmin([self panelWide], W0 - FEEDMIN), fw = W0 - pw;
     screen.frame = shade.frame = NSMakeRect(0, 0, fw, H0); panel.hidden = off; panelBtn.on = !off; grip.frame = off ? NSMakeRect(fw - 14, H0 / 2 - 60, 14, 120) : NSMakeRect(fw - 7, 0, 14, H0);
-    panelBtn.frame = NSMakeRect(fw - 16 - 40, 14, 40, 40); photoBtn.frame = NSMakeRect(fw - 16 - 86, 14, 40, 40); turnBtn.frame = NSMakeRect(fw - 16 - 132, 14, 40, 40); gridBtn.frame = NSMakeRect(fw - 16 - 40, H0 - 54, 40, 40); eyeBtn.frame = NSMakeRect(fw - 16 - 86, H0 - 54, 40, 40); [shape setFrameOrigin:NSMakePoint(16, H0 - 52)];
-    [self placeHead]; if (off) return;
+    panelBtn.frame = NSMakeRect(fw - 16 - 40, 14, 40, 40); photoBtn.frame = NSMakeRect(fw - 16 - 86, 14, 40, 40); turnBtn.frame = NSMakeRect(fw - 16 - 132, 14, 40, 40); gridBtn.frame = NSMakeRect(fw - 16 - 40, H0 - 54, 40, 40); eyeBtn.frame = NSMakeRect(fw - 16 - 86, H0 - 54, 40, 40); followBtn.frame = NSMakeRect(fw - 16 - 132, H0 - 54, 40, 40); [shape setFrameOrigin:NSMakePoint(16, H0 - 52)];
+    [self placeHead]; [self placeGauge]; if (off) return;
     panel.frame = NSMakeRect(fw, 0, pw, H0); const CGFloat Wp = pw, Hp = H0; [CATransaction begin]; [CATransaction setDisableActions:YES]; glassy.frame = CGRectMake(0, 0, Wp, Hp); [CATransaction commit];
     [tabs setFrameOrigin:NSMakePoint(floor((Wp - tabs.frame.size.width) / 2), 16)]; pageName.frame = NSMakeRect(pad, 84, Wp - 2 * pad, 20); pageState.frame = NSMakeRect(pad, 104, Wp - 2 * pad, 32);
     // ring buttons in one row at the bottom
@@ -909,11 +1131,11 @@ static bool isNormal(const Knob &k, double v) { return fabs(v - k.def) < k.step 
     // the wheel: 73 % of the window height is always filled by the ring, in 9:16 and in 16:9; in the tall window the circle is bigger, and ticks and rim grow with it
     const CGFloat sy = top - 56, cy = (142 + top - 116) / 2, half = Hp * .364, show = fmin(half * .554, Wp * .385), R = (half * half + show * show) / (2 * show), air = ceil(R * .46); wheel.show = show; wheel.radius = R; wheel.frame = NSMakeRect(Wp - show - air, cy - R - air, show + air, 2 * (R + air)); wheel.needsLayout = YES;
     double dy = sy + 24 - cy, in = fabs(dy) < R + 14 ? fmax(0, sqrt((R + 14) * (R + 14) - dy * dy) - (R - show)) : 0; strip.frame = NSMakeRect(pad, sy, Wp - pad - 10 - in, 46);
-    CGFloat ly = 152, lh = top - 164; if (page == 4) { numbers.frame = NSMakeRect(pad, 146, Wp - 2 * pad, 86); ly = 244; lh = top - 254; } if (page == 2 && editing) { editHint.frame = NSMakeRect(pad, 143, Wp - 2 * pad, 20); ly = 176; lh = top - 12 - ly; } else if (page == 2) { folderStrip.frame = NSMakeRect(pad, 146, Wp - pad - 20, 38); ly = 190; strength.frame = NSMakeRect(pad, top - 90, Wp - 2 * pad, 76); lh = top - 90 - 12 - ly; }
+    CGFloat ly = 152, lh = top - 164; if (page == 4) { numbers.frame = NSMakeRect(pad, 146, Wp - 2 * pad, 86); [quality setFrameOrigin:NSMakePoint(Wp - pad - quality.wish, 242)]; qualityName.frame = NSMakeRect(pad, 250, Wp - 2 * pad - quality.wish - 8, 20); qualityNote.frame = NSMakeRect(pad, 282, Wp - 2 * pad, 18); [freeSwitch setFrameOrigin:NSMakePoint(Wp - pad - freeSwitch.wish, 308)]; freeName.frame = NSMakeRect(pad, 316, Wp - 2 * pad - freeSwitch.wish - 8, 20); line.frame = NSMakeRect(pad, 356, Wp - 2 * pad, 46); lineNote.frame = NSMakeRect(pad, 401, Wp - 2 * pad, 18); ly = 432; lh = top - 442; } if (page == 2 && editing) { editHint.frame = NSMakeRect(pad, 143, Wp - 2 * pad, 20); ly = 176; lh = top - 12 - ly; } else if (page == 2) { folderStrip.frame = NSMakeRect(pad, 146, Wp - pad - 20, 38); ly = 190; strength.frame = NSMakeRect(pad, top - 90, Wp - 2 * pad, 76); lh = top - 90 - 12 - ly; }
     list.frame = NSMakeRect(12, ly, Wp - 24, lh); CGFloat lw = Wp - 24;
-    peekOn = page == 1 && group == 0; if (peekOn && light) [self arrangeLight:lw height:lh];
+    peekOn = page == 1 && group == 0; tilesOn = page == 1 && group == 4; if (peekOn && light) [self arrangeLight:lw height:lh]; else if (tilesOn && modeBoard) [self arrangeModes:lw height:lh];
     else if (page == 1 || page == 4) {      // five rows always fit; the first slider is always at the same height
-        CGFloat row = floor(page == 4 ? fmin(72, fmax(60, (lh - 60) / fmax(1, slides.count))) : fmin(108, fmax(72, lh / 5))), y = 0; for (Slide *s in slides) { s.frame = NSMakeRect(12, y, lw - 24, row - (row > 80 ? 10 : 7)); y += row; } for (NSView *v in list.documentView.subviews) if ([v.identifier isEqual:@"new"]) { v.frame = NSMakeRect(12, y, lw - 24, 44); y += 56; } list.documentView.frame = NSMakeRect(0, 0, lw, fmax(y, page == 4 ? y : lh)); }
+        CGFloat row = floor(page == 4 ? fmin(72, fmax(60, (lh - 60) / fmax(1, slides.count))) : fmin(108, fmax(72, lh / 5))), y = 0; for (NSView *v in list.documentView.subviews) if ([v.identifier isEqual:@"note"]) { v.frame = NSMakeRect(12, 0, lw - 24, 38); y = 50; row = fmin(row, 72); } for (Slide *s in slides) { s.frame = NSMakeRect(12, y, lw - 24, row - (row > 80 ? 10 : 7)); y += row; } for (NSView *v in list.documentView.subviews) if ([v.identifier isEqual:@"new"]) { v.frame = NSMakeRect(12, y, lw - 24, 44); y += 56; } list.documentView.frame = NSMakeRect(0, 0, lw, fmax(y, page == 4 ? y : lh)); }
     else { for (NSView *v in list.documentView.subviews) [v setFrameSize:NSMakeSize(lw - 12, v.frame.size.height)]; NSRect d = list.documentView.frame; d.size.width = lw; list.documentView.frame = d; }
     if (page) { [self drawModes]; return; }
     // eyebrow, number, one grey sentence, - and +: the middle of the - + buttons sits just under the middle of the wheel
@@ -980,17 +1202,21 @@ const bool af = cam == FOCUS && ![self manualFocus]; reel.middle = none ? @"Off"
 }
 - (void)pageTitle {      // who and how: SONY ZV-E10 / Live in OBS
     NSString *a, *b; NSColor *c = page == 0 && accent ? accent : OKIEBLUE;
-    if (page == 0) { a = @"Sony ZV-E10"; b = liveText ?: @""; if (liveBad) c = rgb(0xE0964F); } else if (page == 1) { a = @"Picture"; b = @[@"Light", @"Color", @"Noise", @"Glow"][group]; }
+    if (page == 0) { a = @"Sony ZV-E10"; b = liveText ?: @""; if (liveBad) c = rgb(0xE0964F); } else if (page == 1) { a = @"Picture"; b = @[@"Light", @"Color", @"Noise", @"Glow", [self modeName]][group]; }
     else if (page == 2 && editing) { a = @"LUT"; b = editing == 1 ? @"Edit folders" : [self nameOf:editId]; } else if (page == 2) { a = @"LUT"; b = ![set[@"lut"] length] ? @"None yet" : [set[@"lutOn"] boolValue] ? [self tidy:[set[@"lut"] lastPathComponent].stringByDeletingPathExtension] : @"Off"; } else if (page == 3) { a = @"Looks"; b = @"Your saved pictures"; } else { a = @"Developer"; b = liveText ?: @""; }
     [self set:pageName text:a.uppercaseString font:manrope(700, 14) color:white(.7) kern:2.4]; [self set:pageState text:b font:manrope(700, 23) color:c kern:0];
 }
 - (void)drawModes {
     if (page == 0) for (NSString *key in [self pageModes:0]) modes[key].accent = accent;
-    if (page == 1) {      // a small dot = something in this group is not on normal
+    if (page == 1) {      modes[@"g4"].dot = [set[@"gamma"] intValue] != 0; [self drawTiles];      // a small dot = something in this group is not on normal
         for (int g = 0; g < 4; g++) { bool any = false; for (NSString *k in [self knobsOf:g]) any |= !isNormal([self knob:k], [set[k] doubleValue]); if (g == 0) any |= !straight(curves); Tap *t = modes[[NSString stringWithFormat:@"g%d", g]]; t.dot = any; } }
-    if (page == 2) { modes[@"lutOn"].on = [set[@"lutOn"] boolValue]; modes[@"lutOn"].title = modes[@"lutOn"].on ? @"LUT on" : @"LUT off"; modes[@"base"].title = [set[@"normal"] boolValue] ? @"For normal" : @"For LOG"; modes[@"mine"].on = [[set[@"lut"] stringByExpandingTildeInPath] isEqual:[self mine].stringByExpandingTildeInPath] && [self mine].length; }
+    if (page == 2) { modes[@"lutOn"].on = [set[@"lutOn"] boolValue]; modes[@"lutOn"].title = modes[@"lutOn"].on ? @"LUT on" : @"LUT off"; modes[@"base"].title = [set[@"gamma"] intValue] ? [self modeName] : [set[@"normal"] boolValue] ? @"For normal" : @"For LOG"; modes[@"mine"].on = [[set[@"lut"] stringByExpandingTildeInPath] isEqual:[self mine].stringByExpandingTildeInPath] && [self mine].length; }
     if (page == 2 && editing) { modes[@"resetPlan"].title = planBefore ? @"Undo" : @"Reset"; modes[@"resetPlan"].icon = planBefore ? @"undo" : @"refresh"; modes[@"resetPlan"].needsDisplay = YES; modes[@"drop"].title = pickedLuts.count ? [NSString stringWithFormat:@"Remove %lu", pickedLuts.count] : @"Remove folder"; modes[@"move"].title = pickedLuts.count ? [NSString stringWithFormat:@"Move %lu", pickedLuts.count] : @"Move to"; modes[@"move"].alphaValue = pickedLuts.count ? 1 : .4; }
-    if (page == 4) { modes[@"record"].on = recLeft > 0; modes[@"record"].title = recLeft > 0 ? [NSString stringWithFormat:@"%d s", recLeft / 30 + 1] : @"Record"; }
+    if (page == 4) {      // RAW quality: the note is short, the reason of a "no" stays until you pick again
+        std::string why; { std::lock_guard<std::mutex> l(noteMu); why = fullNote; } const int f = wantKind; const bool busy = [liveText length] && !liveBad && f != kindNow && !(f == FAST && kindNow == FASTW); quality.index = f;
+        freeSwitch.index = freeOk; [self latencyNote]; [self set:qualityName text:@"RAW" font:manrope(700, 15) color:white(1) kern:0]; [self set:freeName text:@"60 without HDMI" font:manrope(700, 15) color:white(1) kern:0]; [self set:qualityNote text:why.size() ? @(why.c_str()) : busy ? @"Switching" : f == FAST ? kindNow == FASTW ? @"Whole picture, nothing is recorded" : [self cardNote] : f == WIDE ? @"Room to follow you" : f == FULLRAW ? @"Every pixel, 12 bit" : @"Packed by Sony" font:manrope(600, 12.5) color:why.size() ? rgb(0xE0964F) : white(.45) kern:0]; qualityNote.toolTip = why.size() ? @(why.c_str()) : nil;
+        modes[@"record"].toolTip = [NSString stringWithFormat:@"5 seconds of RAW, %d MB, into rawcam/clips", f == FAST ? kindNow == FASTW ? 690 : 540 : f == WIDE ? 400 : f == FULLRAW ? 690 : 340]; }
+    if (page == 4) { modes[@"record"].on = recLeft > 0; modes[@"record"].title = recLeft > 0 ? [NSString stringWithFormat:@"%d s", recLeft / (is60(kindNow) ? 60 : 30) + 1] : @"Record"; }
 }
 
 // ---- LUTs: folders in the strip, names in a list
@@ -1013,8 +1239,8 @@ const bool af = cam == FOCUS && ![self manualFocus]; reel.middle = none ? @"Off"
     if (editing) { [self fillEdit]; return; }
     if ([[self folderNow] isEqual:FAVS]) { NSPoint at = list.contentView.bounds.origin; [self showFolder:folderAt]; NSView *d = list.documentView; at.y = fmin(at.y, fmax(0, d.frame.size.height - list.contentView.bounds.size.height)); [d scrollPoint:at]; } else for (Tap *t in list.documentView.subviews) if ([t isKindOfClass:Tap.class] && [t.identifier isEqual:f]) t.star = had ? 1 : 2;
 }
-// The files stay where they are on the disk. What he changes here is only kept as a plan in the settings: "lutPlan" = [{id, name, hidden, luts}], in the order of the list.
-// id = the folder on the disk, "Favorites", or "own:..." for a folder he made. "luts" is only there when he sorted that folder or moved something into it
+// The files stay where they are on the disk. What you change here is only kept as a plan in the settings: "lutPlan" = [{id, name, hidden, luts}], in the order of the list.
+// id = the folder on the disk, "Favorites", or "own:..." for a folder you made. "luts" is only there when you sorted that folder or moved something into it
 - (NSArray<NSMutableDictionary *> *)readPlan {
     NSMutableArray *a = [NSMutableArray new]; NSMutableSet *seen = [NSMutableSet new]; if ([set[@"lutPlan"] isKindOfClass:NSArray.class]) for (NSDictionary *d in set[@"lutPlan"]) {
         if (![d isKindOfClass:NSDictionary.class] || ![d[@"id"] isKindOfClass:NSString.class] || [seen containsObject:d[@"id"]]) continue; [seen addObject:d[@"id"]]; NSMutableDictionary *e = [@{@"id": d[@"id"]} mutableCopy];
@@ -1061,7 +1287,7 @@ const bool af = cam == FOCUS && ![self manualFocus]; reel.middle = none ? @"Off"
     s.sorted = ^{ [me sorted]; }; s.frame = NSMakeRect(0, 0, list.frame.size.width, y); [s lay:NO]; list.documentView = s; at.y = fmin(at.y, fmax(0, y - list.contentView.bounds.size.height)); [s scrollPoint:at]; [self drawHint];
 }
 - (void)drawHint { [self set:editHint text:hintText ?: editing == 1 ? @"Pull a row to move it. Click it to look inside." : [editId isEqual:BIN] ? @"The arrow brings it back." : [editId isEqual:FAVS] ? @"Pull a row to move it." : @"Pick with the circle, then Move or Remove." font:manrope(600, 13) color:white(hintText ? .85 : .45) kern:0]; }
-- (NSMutableArray<NSMutableDictionary *> *)planNow {      // every folder in the order he sees, ready to be changed. What is not shown (removed, or not there now) keeps its place
+- (NSMutableArray<NSMutableDictionary *> *)planNow {      // every folder in the order you see, ready to be changed. What is not shown (removed, or not there now) keeps its place
     NSMutableArray *a = [NSMutableArray arrayWithArray:[self readPlan]]; if (![self entry:FAVS of:a]) [a insertObject:[@{@"id": FAVS} mutableCopy] atIndex:0]; for (NSString *k in allNames) if (![self entry:k of:a]) [a addObject:[@{@"id": k} mutableCopy]]; return a;
 }
 - (NSMutableDictionary *)entry:(NSString *)k of:(NSArray *)plan { for (NSMutableDictionary *d in plan) if ([d[@"id"] isEqual:k]) return d; return nil; }
@@ -1109,7 +1335,7 @@ const bool af = cam == FOCUS && ![self manualFocus]; reel.middle = none ? @"Off"
     [pickedLuts removeAllObjects]; hintText = [NSString stringWithFormat:ps.count == 1 ? @"%lu LUT moved to %@." : @"%lu LUTs moved to %@.", ps.count, fresh ? @"New folder" : [self nameOf:to]]; [self keepPlan:plan]; if (fresh) { [self edit:2 folder:to]; [self renameFolder]; nameField.stringValue = @""; }
 }
 - (void)take:(NSArray<NSString *> *)ps outOf:(NSArray *)plan { for (NSMutableDictionary *d in plan) if (d[@"luts"]) { NSMutableArray *a = [NSMutableArray new]; for (NSString *q in d[@"luts"]) if (![ps containsObject:q.stringByExpandingTildeInPath]) [a addObject:q]; d[@"luts"] = a; } }
-- (void)dropFolder:(NSString *)k {      // out of the list, into "Removed". Never touches a file. A folder he made himself: LUTs that came from a pack go back there
+- (void)dropFolder:(NSString *)k {      // out of the list, into "Removed". Never touches a file. A folder you made: LUTs that came from a pack go back there
     if (!k || [k isEqual:FAVS]) return; [self nameDone:NO]; NSString *n = [self nameOf:k]; const bool own = [k hasPrefix:@"own:"]; bool back = false; [self markStep]; NSArray *was = planBefore; NSMutableArray *plan = [self planNow]; NSMutableDictionary *e = [self entry:k of:plan]; if (!e) return;
     if (own) { NSMutableArray *l = [NSMutableArray new]; for (NSString *q in e[@"luts"]) if (homeOf[q.stringByExpandingTildeInPath]) back = true; else [l addObject:q]; e[@"luts"] = l; if (l.count) e[@"removed"] = @YES; else [plan removeObject:e]; } else e[@"removed"] = @YES;
     set[@"lutPlan"] = plan; [self saveSoon]; [self findFolders]; if (editing == 2) { editId = nil; [self edit:1 folder:nil]; } planBefore = was; hintText = [NSString stringWithFormat:back ? @"%@ removed, its LUTs are back." : @"%@ removed.", n]; [self fillEdit]; [self drawModes];
@@ -1152,12 +1378,12 @@ const bool af = cam == FOCUS && ![self manualFocus]; reel.middle = none ? @"Off"
 // ---- values <-> window
 - (void)save { NSData *d = [NSJSONSerialization dataWithJSONObject:set options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys | NSJSONWritingWithoutEscapingSlashes error:nil]; [d writeToFile:self.settingsPath atomically:YES]; }
 - (void)saveSoon { [saveTimer invalidate]; __weak App *me = self; saveTimer = [NSTimer scheduledTimerWithTimeInterval:.6 repeats:NO block:^(NSTimer *t) { App *s = me; if (s) { s->saveTimer = nil; [s save]; } }]; }
-- (void)changed { [self applyKnobs]; [self saveSoon]; if (!win) return; for (Slide *s in slides) s.value = [set[s.key] doubleValue]; [self showLight]; strength.value = [set[@"look"] doubleValue]; [self markLUT]; if (page == 2) [self pageTitle]; if (page == 0 && [self warm] && !wheel.busy && !strip.busy) { wheel.pos = [self posNow]; [self syncStrip]; [self drawNumber]; } [self drawModes]; }
+- (void)changed { [self applyKnobs]; [self saveSoon]; if (!win) return; for (Slide *s in slides) if (set[s.key]) s.value = [set[s.key] doubleValue]; [self showLight]; strength.value = [set[@"look"] doubleValue]; [self markLUT]; if (page == 2) [self pageTitle]; if (page == 0 && [self warm] && !wheel.busy && !strip.busy) { wheel.pos = [self posNow]; [self syncStrip]; [self drawNumber]; } [self drawModes]; }
 - (void)reset:(id)x { for (auto &k : KNOBS) set[k.key] = @(k.def); curves = Curves(); set[@"curve"] = curveSave(curves); before = nil; [self myLUT:nil]; }
 - (void)myLUT:(id)x { if (![self mine].length) { [self changed]; return; } set[@"look"] = @([self mineLook]); [self useLUT:[self mine].stringByExpandingTildeInPath]; [self followLUT]; }
 - (void)keepMine { if (![set[@"lut"] length]) { NSBeep(); return; } set[@"myLUT"] = [set[@"lut"] stringByAbbreviatingWithTildeInPath]; set[@"myLook"] = set[@"look"]; strength.def = [self mineLook]; strength.needsDisplay = YES; [self saveSoon]; [self drawModes]; }
 - (void)lutSwitch { if (![set[@"lut"] length]) { NSBeep(); return; } set[@"lutOn"] = @(![set[@"lutOn"] boolValue]); [self changed]; }
-- (void)basePicked:(NSInteger)i { set[@"normal"] = @(i == 1); [self changed]; }
+- (void)basePicked:(NSInteger)i { if ([set[@"gamma"] intValue]) set[@"gamma"] = @0; else set[@"normal"] = @(i == 1); [self changed]; }
 - (void)viewMenu {
     NSMenu *m = [NSMenu new]; NSArray *n = @[@"Finished picture", @"Before the LUT", @"Focus help (green edges)", @"Too bright / too dark", @"Movement map", @"Sensor picture"];
     for (NSUInteger i = 0; i < n.count; i++) { NSMenuItem *it = [m addItemWithTitle:n[i] action:@selector(viewPicked:) keyEquivalent:@""]; it.target = self; it.tag = i; it.state = [set[@"view"] intValue] == (int)i; } [m addItem:NSMenuItem.separatorItem]; NSMenuItem *up = [m addItemWithTitle:@"Turn upside down" action:@selector(flipView:) keyEquivalent:@""]; up.target = self; [m popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, 42) inView:eyeBtn];
@@ -1185,13 +1411,13 @@ const bool af = cam == FOCUS && ![self manualFocus]; reel.middle = none ? @"Off"
     NSAlert *a = [NSAlert new]; a.messageText = @"Name of this look"; [a addButtonWithTitle:@"Save"]; [a addButtonWithTitle:@"Cancel"]; NSTextField *t = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 220, 24)]; t.stringValue = @"My look"; a.accessoryView = t; a.window.initialFirstResponder = t;
     [a beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) {
         NSString *n = [[t.stringValue stringByReplacingOccurrencesOfString:@"/" withString:@"-"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]; if (r != NSAlertFirstButtonReturn || !n.length || [n hasPrefix:@"."]) return;
-        NSMutableDictionary *d = [self->set mutableCopy]; for (NSString *k in @[@"view", @"turn", @"grid", @"page", @"param", @"group", @"panelTall", @"panelWide", @"panelOff", @"favLuts", @"lutPlan", @"lutFolders", @"lutRules", @"myLUT", @"myLook"]) [d removeObjectForKey:k]; for (auto &a : self->adj) [d removeObjectForKey:a.key];
+        NSMutableDictionary *d = [self->set mutableCopy]; for (NSString *k in @[@"view", @"turn", @"grid", @"page", @"param", @"group", @"panelTall", @"panelWide", @"panelOff", @"favLuts", @"lutPlan", @"lutFolders", @"lutRules", @"myLUT", @"myLook", @"rawFull", @"wide", @"sixty", @"noCable", @"recordFor60", @"follow", @"focusWay", @"buffer", @"buffer60", @"bufferWait", @"celsius"]) [d removeObjectForKey:k]; for (auto &a : self->adj) [d removeObjectForKey:a.key];
         [[NSJSONSerialization dataWithJSONObject:d options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:nil] writeToFile:[[self folder:@"looks"] stringByAppendingFormat:@"/%@.json", n] atomically:YES]; [self fillLooks];
     }];
 }
 - (void)loadLook:(NSString *)p {
     NSData *j = [NSData dataWithContentsOfFile:p]; NSDictionary *d = j ? [NSJSONSerialization JSONObjectWithData:j options:0 error:nil] : nil; if (![d isKindOfClass:NSDictionary.class]) return;
-    if (d[@"lut"]) [self useLUT:d[@"lut"]]; [set addEntriesFromDictionary:d]; curves = curveRead(d[@"curve"]); set[@"curve"] = curveSave(curves); before = nil; [self changed];      // looks from before the curve: a straight line
+    if (d[@"lut"]) [self useLUT:d[@"lut"]]; set[@"gamma"] = @0; [set addEntriesFromDictionary:d]; curves = curveRead(d[@"curve"]); set[@"curve"] = curveSave(curves); before = nil; [self changed];      // looks from before the curve: a straight line
 }
 
 // ---- developer
@@ -1200,7 +1426,29 @@ const bool af = cam == FOCUS && ![self manualFocus]; reel.middle = none ? @"Off"
 }
 - (void)openFolder:(id)x { [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:self.home]]; }
 - (void)realign:(id)x { wantRealign = true; }
-- (void)recordRaw:(id)x { if (recLeft > 0) return; recPath = [[self folder:@"clips"] stringByAppendingFormat:@"/%@.RAW", [self stamp]]; recLeft = 150; }
+- (NSString *)rawNote { std::lock_guard<std::mutex> l(noteMu); return @(fullNote.c_str()); }
+- (NSString *)cardNote { const int64_t s = cardLeft; return s < 0 ? @"Zoom 1.13, the camera records to its card" : [NSString stringWithFormat:@"Zoom 1.13, records to the card (%@ left)", s >= 5400 ? [NSString stringWithFormat:@"%.0f hours", s / 3600.] : [NSString stringWithFormat:@"%lld minutes", s / 60]]; }
+- (NSString *)lineKey { return kindNow == FASTW ? @"bufferWait" : kindNow == FAST ? @"buffer60" : @"buffer"; }      // 60 has its own latency setting, with and without a recording
+- (void)latencyFits {      // the bar for 30 or for 60 pictures
+    const bool f = is60(kindNow); mail.most = f ? 12 : (int)Mail::MOST; const int n = MIN(mail.most.load(), MAX(0, [set[[self lineKey]] intValue])); mail.depth = n; if (!line) return; line.hi = mail.most; line.def = kindNow == FASTW ? WAITLINE : f ? 8 : 0; line.value = n; tipAt = 0; [self latencyNote]; line.needsDisplay = YES;
+}
+- (void)latency:(int)n { n = MIN(mail.most.load(), MAX(0, n)); set[[self lineKey]] = @(n); mail.depth = n; line.value = n; tipAt = 0; [self saveSoon]; [self latencyNote]; }
+- (void)latencyNote {      // one short grey line: what is advised, and if it runs smooth
+    if (now() - tipAt > 2) { tipAt = now(); tip = mail.tip(); line.mark = tip.advised; } NSString *t; const int n = mail.depth, ms = lround(tip.advised * mail.period * 1000); const bool good = tip.known && tip.misses < 3;
+    if (!tip.known) t = @"Measuring"; else if (n == tip.advised) t = good ? @"Advised setting, runs smooth" : [NSString stringWithFormat:@"Advised setting, %d late in the last minute", tip.misses]; else t = [NSString stringWithFormat:@"Advised: %d ms%@", ms, good ? @"" : [NSString stringWithFormat:@", %d late in the last minute", tip.misses]];
+    if (![lineNote.stringValue isEqual:t]) [self set:lineNote text:t font:manrope(600, 12.5) color:good || !tip.known ? white(.45) : rgb(0xE0964F) kern:0];
+}
+- (void)rawKind:(int)k {
+    if (k == FAST && recordOk && !liveSince && !getenv("RAWCAM_FAKE")) { std::lock_guard<std::mutex> l(noteMu); fullNote = "60 starts when the camera is live"; quality.index = wantKind; return; }      // it presses the record button: never later by itself
+    set[@"rawFull"] = @(k == FULLRAW); set[@"wide"] = @(k == WIDE); set[@"sixty"] = @(k == FAST); wantKind = k; if (k == FAST) look60 = true; { std::lock_guard<std::mutex> l(noteMu); fullNote.clear(); } quality.index = k; if (k != WIDE) [self follow:NO]; [self saveSoon]; }
+- (void)freeKind:(bool)on { set[@"noCable"] = @(on); freeOk = on; look60 = true; unhint(); freeSwitch.index = on; [self saveSoon]; }      // 60 without the HDMI cable: on or off
+- (void)follow:(bool)on { set[@"follow"] = @(on); if (on && !following) finder.forget(); if (on && wantKind != WIDE) [self rawKind:WIDE]; following = on; followBtn.on = on; [self saveSoon]; }      // off: the picture glides back to the middle and stays wide, so nothing stops
+- (void)followSwitch { [self follow:!following]; }
+- (bool)focusAtX:(double)x y:(double)y {      // a click on the picture: which place on the sensor is that?
+    if (!focusWay || [self manualFocus] || camNow[FOCUS] < 0) return false; const int t = screen.turn; double c = t == 90 ? y : t == 270 ? 1 - y : t == 180 ? 1 - x : x, r = t == 90 ? 1 - x : t == 270 ? x : t == 180 ? 1 - y : y;
+    if (kindNow == FAST) { c = (FX + c * FW) / W; r = (FY + r * FH) / H; } else r = (cutTop + r * H) / rowsOf(kindNow); focusSpot = cameraSpot(c, r); return true;
+}
+- (void)recordRaw:(id)x { if (recLeft > 0) return; recPath = [[self folder:@"clips"] stringByAppendingFormat:@"/%@.RAW", [self stamp]]; recLeft = is60(kindNow) ? 300 : 150; }
 - (NSArray *)adjKeys { NSMutableArray *a = [NSMutableArray new]; for (auto &x : adj) [a addObject:x.key]; return a; }
 - (void)copyReport:(id)x {
     NSData *d = [NSJSONSerialization dataWithJSONObject:set options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys | NSJSONWritingWithoutEscapingSlashes error:nil];
@@ -1219,12 +1467,15 @@ const bool af = cam == FOCUS && ![self manualFocus]; reel.middle = none ? @"Off"
     if ([c[@"lut"] isKindOfClass:NSString.class]) { [self useLUT:c[@"lut"]]; [self followLUT]; }
     if (NSNumber *v = num(@"lutOn")) { set[@"lutOn"] = v; change = true; }
     if (NSNumber *v = num(@"normal")) { set[@"normal"] = v; change = true; }
+    if (NSNumber *v = num(@"profile")) for (auto &r : READY) if (r.pp == v.intValue) [self takeMode:r.gamma colour:r.colour]; if (NSNumber *v = num(@"gamma")) [self takeMode:MIN(6, MAX(0, v.intValue)) colour:-1]; if (NSNumber *v = num(@"gamut")) [self takeMode:-1 colour:MIN(3, MAX(0, v.intValue))];
     if ([c[@"curve"] isKindOfClass:NSDictionary.class]) { curves = curveRead(c[@"curve"]); set[@"curve"] = curveSave(curves); change = true; } if (NSNumber *v = num(@"channel")) card.channel = MIN(3, MAX(0, v.intValue));
     if (change) [self changed];
     NSArray *names = @[@"iso", @"shutter", @"fstop", @"focus"];
     for (int k = 0; k < 4; k++) if (NSNumber *v = num(names[k])) if (camNow[k] >= 0) camWant[k] = k == SHUTTER ? (1 << 16 | v.longLongValue) : k == ISO && !v.longLongValue ? 0xFFFFFF : v.longLongValue;
-    if (num(@"reload")) [self reload:nil]; if (num(@"realign")) wantRealign = true; if (num(@"dump")) wantDump = true; if (num(@"record")) [self recordRaw:nil]; if (num(@"photo")) [self takePhoto:nil];
-    NSString *pk = [c[@"param"] isKindOfClass:NSString.class] ? c[@"param"] : nil; if (num(@"tab") || pk) [self showPage:num(@"tab") ? MIN(4, MAX(0, num(@"tab").intValue)) : page param:pk]; if (NSNumber *v = num(@"group")) [self showPage:1 param:nil], [self showGroup:MIN(3, MAX(0, v.intValue))];
+    if (NSNumber *v = num(@"noCable")) [self freeKind:v.boolValue];
+    if (NSNumber *v = num(@"recordFor60")) { recordOk = v.boolValue; set[@"recordFor60"] = @(v.boolValue); [self saveSoon]; }      // only by script: 60 with a recording, for the time without an HDMI cable
+    if (NSNumber *v = num(@"rawFull")) [self rawKind:v.boolValue ? FULLRAW : PACKED]; if (NSNumber *v = num(@"wide")) [self rawKind:v.boolValue ? WIDE : PACKED]; if (NSNumber *v = num(@"sixty")) [self rawKind:v.boolValue ? FAST : PACKED]; if (NSNumber *v = num(@"follow")) [self follow:v.boolValue]; if (NSNumber *v = num(@"focusWay")) { set[@"focusWay"] = @(MIN(2, MAX(0, v.intValue))); focusWay = [set[@"focusWay"] intValue]; [self saveSoon]; } if (NSNumber *v = num(@"buffer")) [self latency:v.intValue]; if (NSNumber *v = num(@"celsius")) { set[@"celsius"] = @(v.boolValue); [self saveSoon]; [self drawGauge]; } if (getenv("RAWCAM_TEST")) if (NSNumber *v = num(@"temp")) { bodyC10 = v.intValue; cellC10 = v.intValue - 80; } if (num(@"reload")) [self reload:nil]; if (num(@"realign")) wantRealign = true; if (num(@"dump")) wantDump = true; if (num(@"record")) [self recordRaw:nil]; if (num(@"photo")) [self takePhoto:nil];
+    NSString *pk = [c[@"param"] isKindOfClass:NSString.class] ? c[@"param"] : nil; if (num(@"tab") || pk) [self showPage:num(@"tab") ? MIN(4, MAX(0, num(@"tab").intValue)) : page param:pk]; if (NSNumber *v = num(@"group")) [self showPage:1 param:nil], [self showGroup:MIN(4, MAX(0, v.intValue))];
     if (NSNumber *v = num(@"turn")) [self setTurn:(v.intValue / 90 * 90) % 360]; if (NSNumber *v = num(@"panel")) [self panelTo:v.doubleValue];
     if (NSNumber *v = num(@"reelAt")) if (getenv("RAWCAM_TEST")) reel.pos = v.doubleValue;      // halfway between two numbers, for pictures
     if (NSNumber *v = num(@"wheel")) [wheel glideTo:v.doubleValue tell:true]; if (NSNumber *v = num(@"strip")) [strip glideTo:v.doubleValue tell:true];      // same way as a finger
@@ -1241,7 +1492,7 @@ const bool af = cam == FOCUS && ![self manualFocus]; reel.middle = none ? @"Off"
     if (getenv("RAWCAM_TEST")) {      // tests only: where things are, from the top left of the window
         NSMutableDictionary *pl = [NSMutableDictionary new]; auto at = [&](NSString *n, NSView *v, NSRect f) { NSRect t = [v convertRect:f toView:nil]; pl[n] = @[@(t.origin.x), @(self->win.contentView.bounds.size.height - NSMaxY(t)), @(t.size.width), @(t.size.height)]; };
         if (page == 1 && group == 0 && card) { at(@"box", card, [card box]); for (int i = 0; i < 5; i++) at([NSString stringWithFormat:@"b%d", i], card, [card button:i]); for (Turn *t in turns) at(t.key, t, t.bounds); for (Shot *t in ready) at(t.name, t, t.bounds); at(@"Auto", autoBtn, autoBtn.bounds); at(@"Reset", resetBtn, resetBtn.bounds); }
-        else for (Slide *t in slides) at(t.key, t, NSMakeRect([t xAt:t.lo], [t lineY], [t way], 0)); if (page == 2) at(@"look", strength, NSMakeRect([strength xAt:strength.lo], [strength lineY], [strength way], 0)); if (page == 2) { int i = 0; for (Tap *t in list.documentView.subviews) if ([t isKindOfClass:Tap.class] && i < 40) { at([NSString stringWithFormat:@"row%d", i], t, t.bounds); at([NSString stringWithFormat:@"star%d", i++], t, [t starRect]); } } for (NSString *k in modes) if (!modes[k].hidden) at([@"m:" stringByAppendingString:k], modes[k], modes[k].bounds); if ([list.documentView isKindOfClass:Sorter.class]) { int i = 0; for (Item *t in ((Sorter *)list.documentView).items) { at([NSString stringWithFormat:@"item%d", i], t, t.bounds); at([NSString stringWithFormat:@"eye%d", i], t, [t mark2Rect]); at([NSString stringWithFormat:@"mark%d", i++], t, [t markRect]); } } places = pl;
+        else for (Slide *t in slides) at(t.key, t, NSMakeRect([t xAt:t.lo], [t lineY], [t way], 0)); if (page == 2) at(@"look", strength, NSMakeRect([strength xAt:strength.lo], [strength lineY], [strength way], 0)); if (page == 2) { int i = 0; for (Tap *t in list.documentView.subviews) if ([t isKindOfClass:Tap.class] && i < 40) { at([NSString stringWithFormat:@"row%d", i], t, t.bounds); at([NSString stringWithFormat:@"star%d", i++], t, [t starRect]); } } if (page == 4) { at(@"quality", quality, quality.bounds); at(@"noCable", freeSwitch, freeSwitch.bounds); } for (NSString *k in modes) if (!modes[k].hidden) at([@"m:" stringByAppendingString:k], modes[k], modes[k].bounds); if ([list.documentView isKindOfClass:Sorter.class]) { int i = 0; for (Item *t in ((Sorter *)list.documentView).items) { at([NSString stringWithFormat:@"item%d", i], t, t.bounds); at([NSString stringWithFormat:@"eye%d", i], t, [t mark2Rect]); at([NSString stringWithFormat:@"mark%d", i++], t, [t markRect]); } } places = pl;
     }
     if (getenv("RAWCAM_TEST")) {      // tests only: what needs a real keyboard, a menu or a file window
         if ([c[@"keys"] isKindOfClass:NSString.class]) for (NSUInteger i = 0; i < [c[@"keys"] length]; i++) { NSString *k = [c[@"keys"] substringWithRange:NSMakeRange(i, 1)]; unsigned short kc = [k isEqual:@"\r"] ? 36 : [k isEqual:@"\033"] ? 53 : 0; [win.firstResponder keyDown:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:win.windowNumber context:nil characters:k charactersIgnoringModifiers:k isARepeat:NO keyCode:kc]]; }
@@ -1262,26 +1513,33 @@ const bool af = cam == FOCUS && ![self manualFocus]; reel.middle = none ? @"Off"
     std::string st; { std::lock_guard<std::mutex> l(statusMu); st = status; } NSMutableDictionary *o = [set mutableCopy]; NSString *pn[NPROP] = {@"iso", @"shutter", @"fstop", @"focus", @"pp", @"battery", @"focusPosition"};
     NSMutableDictionary *cam = [NSMutableDictionary new]; for (int k = 0; k < NPROP; k++) cam[pn[k]] = k == SHUTTER ? (id)shutterText(camNow[k]) : @(camNow[k].load());
     cam[@"busy"] = @(camWant[ISO] >= 0 || camWant[SHUTTER] >= 0 || camWant[FSTOP] >= 0 || camWant[FOCUS] >= 0);
-    NSDictionary *all = @{@"state": @(st.c_str()), @"camera": cam, @"settings": o, @"framesOld": @(oldBy.load() + (int)queued.load()), @"lost": @(lostSeq.load()), @"cameraDrops": @(camDrops.load()), @"macMs": @(lagMs.load()), @"gpuMs": @(gpuMs.load()), @"obs": @(syphon.hasClients), @"seq": @(camSeq.load()), @"shaders": devInfo ?: @"", @"sliders": [self adjKeys], @"param": param ?: @"", @"places": places ?: @{}, @"sizes": sizes ?: @[], @"folders": [self folderList], @"bin": @[binFolders ?: @[], binLuts ?: @[]], @"hint": hintText ?: @"", @"lit": @([self litRows]), @"wheel": @(wheel.pos), @"strip": @(strip.pos)};
+    NSDictionary *all = @{@"state": @(st.c_str()), @"camera": cam, @"settings": o, @"framesOld": @(oldBy.load() + (int)queued.load()), @"lost": @(lostSeq.load()), @"cameraDrops": @(camDrops.load()), @"macMs": @(lagMs.load()), @"gpuMs": @(gpuMs.load()), @"obs": @(syphon.hasClients), @"seq": @(camSeq.load()), @"rawIsFull": @(kindNow == FULLRAW), @"kind": @(kindNow.load()), @"cardLeft": @(cardLeft.load()), @"depth": @(mail.depth.load()), @"cut": @(cutTop.load()), @"following": @(following.load()), @"finder": @[@(finder.looks.load()), @(finder.ms.load()), @(finder.place), @(finder.saw[0]), @(finder.saw[1])], @"profile": [self profileNow], @"rawNote": [self rawNote], @"slots": @(ringSlots.load()), @"body": @(bodyC10 / 10.), @"cell": @(cellC10 / 10.), @"advised": @(mail.tip().advised), @"late": @(mail.tip().misses), @"worstLate": @(round(mail.tip().worst * 10000) / 10), @"skipped": @(mail.replaced), @"shown": @(shown.load()), @"shaders": devInfo ?: @"", @"sliders": [self adjKeys], @"param": param ?: @"", @"places": places ?: @{}, @"sizes": sizes ?: @[], @"folders": [self folderList], @"bin": @[binFolders ?: @[], binLuts ?: @[]], @"hint": hintText ?: @"", @"lit": @([self litRows]), @"wheel": @(wheel.pos), @"strip": @(strip.pos)};
     [[NSJSONSerialization dataWithJSONObject:all options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys | NSJSONWritingWithoutEscapingSlashes error:nil] writeToFile:[self.home stringByAppendingPathComponent:@"state.json"] atomically:YES];
 }
+- (NSArray *)profileNow { NSMutableArray *a = [NSMutableArray new]; if (ppThere) for (int k = 0; k < PP_N; k++) [a addObject:ppNow[k] == PP_NONE ? (id)NSNull.null : @(ppNow[k].load())]; return a; }
 - (int)litRows { int n = 0; if (getenv("RAWCAM_TEST")) for (NSView *v in list.documentView.subviews) if ([v respondsToSelector:@selector(lit)] && [(id<Lit>)v lit]) n++; return n; }
 - (NSArray *)folderList { NSMutableArray *a = [NSMutableArray new]; if (getenv("RAWCAM_TEST")) for (NSString *k in allNames) [a addObject:@{@"name": [self nameOf:k], @"id": k, @"n": @(groups[k].count), @"hidden": @([hiddenOnes containsObject:k]), @"first": [groups[k].firstObject lastPathComponent] ?: @""}]; return a; }
 - (void)fakeCamera {      // for tests without a camera: answers like one
-    if (camNow[ISO] < 0) { std::lock_guard<std::mutex> l(listMu); allowed[ISO] = {0xFFFFFF, 500, 640, 800, 1000, 1250, 1600, 2000, 2500, 3200, 4000, 5000, 6400, 8000, 10000, 12800, 16000, 20000, 25600, 32000}; allowed[SHUTTER].clear(); for (int d : {4, 5, 6, 8, 10, 13, 15, 20, 25, 30, 40, 50, 60, 80, 100, 125, 160, 200, 250, 320, 400, 500, 640, 800, 1000, 1250, 1600, 2000, 2500, 3200, 4000}) allowed[SHUTTER].push_back(1 << 16 | d); camNow[ISO] = 640; camNow[SHUTTER] = 1 << 16 | 160; camNow[FSTOP] = 140; camNow[FOCUS] = 32772; camNow[FOCUSPOS] = 40; camNow[BATTERY] = 42; }
+    if (!wideClip) kindNow = wantKind.load(); if (!ppThere) { const int v[PP_N] = {7, 0, 11, 1, -3, 0, 0, 0, 0, 0, 0, 0, -7}; for (int k = 0; k < PP_N; k++) ppNow[k] = v[k]; camNow[PP] = 8; ppThere = true; }
+    for (int k = 0; k < PP_N; k++) if (int v = ppWant[k].exchange(PP_NONE); v != PP_NONE) { say("pretend camera: profile value %d -> %d", PP_FIRST + k, v); ppNow[k] = v; }
+    if (int64_t f = focusSpot.exchange(-1); f >= 0) say("pretend camera: focus at column %lld, row %lld", f >> 16, f & 0xFFFF);
+    if (camNow[ISO] < 0) { std::lock_guard<std::mutex> l(listMu); allowed[ISO] = {0xFFFFFF, 500, 640, 800, 1000, 1250, 1600, 2000, 2500, 3200, 4000, 5000, 6400, 8000, 10000, 12800, 16000, 20000, 25600, 32000}; allowed[SHUTTER].clear(); for (int d : {4, 5, 6, 8, 10, 13, 15, 20, 25, 30, 40, 50, 60, 80, 100, 125, 160, 200, 250, 320, 400, 500, 640, 800, 1000, 1250, 1600, 2000, 2500, 3200, 4000}) allowed[SHUTTER].push_back(1 << 16 | d); camNow[ISO] = 640; camNow[SHUTTER] = 1 << 16 | 160; camNow[FSTOP] = 140; camNow[FOCUS] = 32772; camNow[FOCUSPOS] = 40; camNow[BATTERY] = 42; bodyC10 = 384; cellC10 = 301; liveSince = now() - 4980; }
     for (int k : {ISO, SHUTTER, FSTOP, FOCUS}) if (camWant[k] >= 0) { say("pretend camera: %d -> %lld", k, camWant[k].load()); camNow[k] = camWant[k].load(); camWant[k] = -1; } int m = focusMove.exchange(0); if (m) { say("pretend camera: focus %+d", m); camNow[FOCUSPOS] = std::max<int64_t>(0, std::min<int64_t>(100, camNow[FOCUSPOS] + m)); }
 }
 - (void)tick {
     static bool fake = NSProcessInfo.processInfo.environment[@"RAWCAM_FAKE"] != nil; if (fake) [self fakeCamera];
+    if (kindOff.exchange(false)) { std::string why; { std::lock_guard<std::mutex> l(noteMu); why = fullNote; } [self rawKind:PACKED]; std::lock_guard<std::mutex> l(noteMu); fullNote = why; }      // the camera part gave up on full or wide RAW
+    static int fits = PACKED; if (fits != kindNow) { fits = kindNow; [self latencyFits]; }
     if (win) [self readCommand];
     double t = now(), dt = t - lastT; if (dt < 0.2) return; std::string st; { std::lock_guard<std::mutex> l(statusMu); st = status; }
     uint32_t sq = camSeq; static double cam_ = 0, out = 0; double c1 = sq > lastSeqShown ? (sq - lastSeqShown) / dt : 0, o1 = (shown - lastShown) / dt; cam_ = cam_ * 0.7 + c1 * 0.3; out = out * 0.7 + o1 * 0.3;
     lastSeqShown = sq; lastShown = shown; lastT = t; bool live = st == "live"; int old = oldBy.load() + (int)queued.load(); worstMs = fmax(worstMs * 0.98, lagMs);
     if (win) {
-        bool late = old > 1, slow = out < 27;
+        bool late = old > 1, slow = out < (is60(kindNow) ? 54 : 27);
         NSString *why = !live ? [[@(st.c_str()) substringToIndex:MIN(1, st.size())].uppercaseString stringByAppendingString:st.size() ? @(st.c_str() + 1) : @""] : late ? [NSString stringWithFormat:@"%d pictures late", old] : slow ? [NSString stringWithFormat:@"Slow, %.0f fps", out] : nil; if ([why hasPrefix:@"Waiting for the camera"]) why = @"Camera is off";
         NSString *now_ = why ?: syphon.hasClients ? @"Live in OBS" : @"Live, OBS is off"; int64_t bat = camNow[BATTERY]; if (![now_ isEqual:liveText]) { liveText = now_; liveBad = why != nil; [self pageTitle]; }
-        NSString *line = camNow[ISO] < 0 ? now_ : [NSString stringWithFormat:@"%@ISO %@ · %@ · f/%@ · Battery %lld%%", why ? [why stringByAppendingString:@" · "] : @"", camText(ISO, camNow[ISO]), camText(SHUTTER, camNow[SHUTTER]), camText(FSTOP, camNow[FSTOP]), bat]; if (![headSub.stringValue isEqual:line]) { headSub.stringValue = line; [self placeHead]; } headSub.textColor = why || (bat >= 0 && bat < 20) ? rgb(0xFFB46A) : white(.8);
+        NSString *line = camNow[ISO] < 0 ? now_ : [NSString stringWithFormat:@"%@ISO %@ · %@ · f/%@ · Battery %lld%%", why ? [why stringByAppendingString:@" · "] : @"", camText(ISO, camNow[ISO]), camText(SHUTTER, camNow[SHUTTER]), camText(FSTOP, camNow[FSTOP]), bat]; if (![headSub.stringValue isEqual:line]) { headSub.stringValue = line; [self placeHead]; } [self drawGauge]; headSub.textColor = why || (bat >= 0 && bat < 20) ? rgb(0xFFB46A) : white(.8);
+        if (page == 1 && ppShown != ppThere) { [self showPage:1 param:nil]; } ppShown = ppThere; if (page == 1 && group == 4) { [self followProfile]; [self pageTitle]; [self drawModes]; }
         int cam = [self camOf:param];
         if (page == 0 && cam >= 0) {      // follow the dials on the camera
             if (cam != FOCUS && [self options:cam] != shownOptions) [self loadParam]; bool idle = !wheel.busy && !strip.busy && !camTimer && now() - touched > 1.5;
@@ -1290,12 +1548,12 @@ const bool af = cam == FOCUS && ![self manualFocus]; reel.middle = none ? @"Off"
         if (page == 4) [self drawModes];
         if (page == 4) {
             auto cell = [](const char *name, NSString *v) { return [NSString stringWithFormat:@"%-12s%-14s", name, v.UTF8String]; }; auto f = [](NSString *t, double v) { return [NSString stringWithFormat:t, v]; };
-            numbers.stringValue = [@[[cell("camera", f(@"%.1f fps", cam_)) stringByAppendingString:cell("to OBS", f(@"%.1f fps", out))], [cell("frames old", f(@"%.0f of 45", old)) stringByAppendingString:cell("OBS", syphon.hasClients ? @"connected" : @"off")], [cell("lost", f(@"%.0f", lostSeq)) stringByAppendingString:cell("cam drops", f(@"%.0f", camDrops))],
-                [cell("graphics", f(@"%.1f ms", gpuMs)) stringByAppendingString:cell("Mac total", [NSString stringWithFormat:@"%.0f, max %.0f ms", lagMs.load(), worstMs])], [cell("profile", camNow[PP] < 0 ? @"-" : f(@"PP%.0f", camNow[PP])) stringByAppendingString:cell("focus at", camNow[FOCUSPOS] < 0 ? @"-" : f(@"%.0f", camNow[FOCUSPOS]))], devInfo.length ? devInfo : @"picture code   ok"] componentsJoinedByString:@"\n"];
+            numbers.stringValue = [@[[cell("camera", f(@"%.1f fps", cam_)) stringByAppendingString:cell("to OBS", f(@"%.1f fps", out))], [cell("frames old", [NSString stringWithFormat:@"%d of %d", old, ringSlots.load()]) stringByAppendingString:cell("OBS", syphon.hasClients ? @"connected" : @"off")], [cell("lost", f(@"%.0f", lostSeq)) stringByAppendingString:cell("cam drops", f(@"%.0f", camDrops))],
+                [cell("graphics", f(@"%.1f ms", gpuMs)) stringByAppendingString:cell("Mac total", [NSString stringWithFormat:@"%.0f, max %.0f ms", lagMs + mail.depth * mail.period * 1000, worstMs + mail.depth * mail.period * 1000])], [cell("profile", camNow[PP] < 0 ? @"-" : f(@"PP%.0f", camNow[PP])) stringByAppendingString:cell("focus at", camNow[FOCUSPOS] < 0 ? @"-" : f(@"%.0f", camNow[FOCUSPOS]))], devInfo.length ? devInfo : @"picture code   ok"] componentsJoinedByString:@"\n"];
         }
         [codeBox speed:o1 > 0 ? gpuMs.load() : 0]; NSDate *d = [self codeDate]; if (d && ![d isEqual:shaderDate]) [self reload:nil];      // changed in another editor
     }
-    static int c = 0; if (++c % 20 == 0) say("%s  |  camera %.1f fps, out %.1f fps  |  lost %u  |  picture %d frames old, Mac needs %.0f ms (graphics %.1f)  |  OBS %s", st.c_str(), cam_, out, lostSeq.load(), old, lagMs.load(), gpuMs.load(), syphon.hasClients ? "connected" : "not connected");
+    static int c = 0; if (++c % 20 == 0) say("%s  |  camera %.1f fps, out %.1f fps  |  lost %u  |  picture %d frames old, Mac needs %.0f ms (graphics %.1f)  |  OBS %s%s", st.c_str(), cam_, out, lostSeq.load(), old, lagMs.load(), gpuMs.load(), syphon.hasClients ? "connected" : "not connected", kindNow == FULLRAW ? "  |  full RAW" : kindNow == FASTW ? "  |  60, no recording" : kindNow == FAST ? "  |  60 mode" : kindNow == WIDE ? following ? "  |  wide RAW, following" : "  |  wide RAW" : "");
 }
 - (void)windowDidChangeOcclusionState:(NSNotification *)n { if (!NSProcessInfo.processInfo.environment[@"RAWCAM_TEST"]) visible = (win.occlusionState & NSWindowOcclusionStateVisible) != 0; }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)a { return NO; }       // closing the window must not cut the stream

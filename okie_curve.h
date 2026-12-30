@@ -51,9 +51,63 @@ kernel void curve(texture2d<float, access::read> in [[texture(0)]], texture2d<fl
     float3 x = clamp(in.read(g).rgb, 0.0f, 1.0f) * 1023.0f; uint3 i = min(uint3(x), 1022u); float3 f = x - float3(i);
     out.write(float4(mix(t[i.r].r, t[i.r + 1].r, f.r), mix(t[i.g].g, t[i.g + 1].g, f.g), mix(t[i.b].b, t[i.b + 1].b, f.b), 1), g);
 }
-kernel void peek(texture2d<float, access::read> in [[texture(0)]], device uchar4 *out [[buffer(1)]], constant uint &w [[buffer(2)]], uint2 g [[thread_position_in_grid]])
+// Full RAW: 12 bit in 2 bytes, little end first, two empty bits at the end. Same scale as the unpacked compressed RAW: black 512, white 16383.
+kernel void unpackFull(device const ushort *src [[buffer(0)]], texture2d<float, access::write> out [[texture(0)]], uint2 g [[thread_position_in_grid]])
 {
-    out[g.y * w + g.x] = uchar4(uchar3(clamp(in.read(g * 6 + 3).rgb, 0.0f, 1.0f) * 255.0f + 0.5f), 255);
+    out.write(float4((float(src[g.y * out.get_width() + g.x]) - 512.0f) / 15871.0f, 0, 0, 1), g);
+}
+kernel void peek(texture2d<float, access::read> in [[texture(0)]], device uchar4 *out [[buffer(1)]], constant uint &w [[buffer(2)]], constant uint &top [[buffer(3)]], uint2 g [[thread_position_in_grid]])
+{
+    out[g.y * w + g.x] = uchar4(uchar3(clamp(in.read(g * 6 + 3 + uint2(0, top)).rgb, 0.0f, 1.0f) * 255.0f + 0.5f), 255);
+}
+// Follow me: a small, brighter copy of the whole wide picture, to look for him
+// S-Log3 / S-Gamut3.Cine (what RawCam makes) -> another picture mode, like the picture profiles in the camera. m0 to m2 = colour space, a and b = shape of the two Cine curves
+struct Mode { float4 m0, m1, m2; float a, b; uint gamma, pad; };
+kernel void picturemode(texture2d<float, access::read> in [[texture(0)]], texture2d<float, access::write> out [[texture(1)]], constant Mode &M [[buffer(1)]], uint2 g [[thread_position_in_grid]])
+{
+    if (g.x >= in.get_width() || g.y >= in.get_height()) return;
+    float3 code = in.read(g).rgb * 876.0f + 64.0f, lin = select((code - 95.0f) * 0.01125f / (171.2102946929f - 95.0f), pow(10.0f, (code - 420.0f) / 261.5f) * 0.19f - 0.01f, code >= 171.2102946929f);
+    float3 v = float3(dot(M.m0.xyz, lin), dot(M.m1.xyz, lin), dot(M.m2.xyz, lin)), p = max(v, 0.0f), o;
+    if (M.gamma == 2 || M.gamma == 3) o = M.b * log(1 + M.a * p);                                                      // Cine1, Cine2: close, Sony does not publish them
+    else if (M.gamma == 4) { float3 x = v / 0.9f; o = select(x * 3.53881278538813f + 0.030001222851889303f, 0.432699f * log10(155.0f * max(x, 0.0f) / 219.0f + 0.037584f) + 0.646596f, x >= 0); }      // S-Log2
+    else if (M.gamma == 5) o = (select(v * (171.2102946929f - 95.0f) / 0.01125f + 95.0f, 420.0f + log10((max(v, 0.01125f) + 0.01f) / 0.19f) * 261.5f, v >= 0.01125f) - 64.0f) / 876.0f;                // S-Log3
+    else if (M.gamma == 6) { float3 e = min(p * 0.265f, 1.0f); o = select(sqrt(3 * e), 0.17883277f * log(max(12 * e - 0.28466892f, 1e-4f)) + 0.55991073f, e > 1 / 12.0f); }                           // HLG
+    else { p = select(0.35f + 0.65f * (1.0f - exp(-(p - 0.35f) / 0.65f)), p, p < 0.35f); o = select(1.099f * pow(p, 0.45f) - 0.099f, 4.5f * p, p < 0.018f); }                                           // ordinary picture, soft highlights
+    out.write(float4(clamp(o, 0.0f, 1.0f), 1), g);
+}
+kernel void shrink(texture2d<float, access::read> in [[texture(0)]], texture2d<float, access::write> out [[texture(1)]], constant uint &top [[buffer(1)]], uint2 g [[thread_position_in_grid]])
+{
+    float3 s = 0; for (uint y = 0; y < 6; y += 2) for (uint x = 0; x < 6; x += 2) s += in.read(g * 6 + uint2(x, y + top)).rgb; out.write(float4(s / 9.0f, 1), g);
+}
+kernel void tile(texture2d<float, access::read> in [[texture(0)]], device uchar4 *out [[buffer(1)]], uint2 g [[thread_position_in_grid]])
+{
+    out[g.y * in.get_width() + g.x] = uchar4(uchar3(clamp(in.read(g).rgb, 0.0f, 1.0f) * 255.0f + 0.5f), 255);
+}
+kernel void see(texture2d<float, access::read> in [[texture(0)]], device uchar4 *out [[buffer(1)]], constant uint &w [[buffer(2)]], uint2 g [[thread_position_in_grid]])
+{
+    float3 s = 0; for (uint y = 0; y < 4; y++) for (uint x = 0; x < 4; x++) s += in.read(g * 4 + uint2(x, y)).rgb;
+    s = clamp((s / 16.0f - 0.06f) * 1.7f, 0.0f, 1.0f); out[g.y * w + g.x] = uchar4(uchar3(s.bgr * 255.0f + 0.5f), 255);
+}
+// 60 pictures per second: only the middle of the picture comes from the camera (1792 x 1008). Makes it 2016 x 1134 again, sharp, without rings along hard edges
+kernel void grow(texture2d<float, access::read> in [[texture(0)]], texture2d<float, access::write> out [[texture(1)]], uint2 g [[thread_position_in_grid]])
+{
+    float2 size = float2(in.get_width(), in.get_height()), p = (float2(g) + 0.5f) * size / float2(out.get_width(), out.get_height()) - 0.5f, b = floor(p), f = p - b, f2 = f * f, f3 = f2 * f; int2 last = int2(size) - 1;
+    float2 w[4] = { -0.5f * f + f2 - 0.5f * f3, 1 - 2.5f * f2 + 1.5f * f3, 0.5f * f + 2 * f2 - 1.5f * f3, 0.5f * f3 - 0.5f * f2 }; float4 s = 0, lo = 1e9f, hi = -1e9f;
+    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) { float4 v = in.read(uint2(clamp(int2(b) + int2(x - 1, y - 1), int2(0), last))); s += v * w[x].x * w[y].y; if ((x == 1 || x == 2) && (y == 1 || y == 2)) { lo = min(lo, v); hi = max(hi, v); } }
+    float4 more = (hi - lo) * 0.1f; out.write(clamp(s, lo - more, hi + more), g);
+}
+kernel void blow(texture2d<float, access::read> in [[texture(0)]], texture2d<float, access::write> out [[texture(1)]], uint2 g [[thread_position_in_grid]])
+{
+    out.write(in.read(uint2(float2(g) * float2(in.get_width(), in.get_height()) / float2(out.get_width(), out.get_height()))), g);
+}
+// Follow me: the part that goes out. On a whole line every pixel is copied as it is; between two lines (only while it moves) a sharp in-between
+kernel void cut(texture2d<float, access::read> in [[texture(0)]], texture2d<float, access::write> out [[texture(1)]], constant float &top [[buffer(1)]], uint2 g [[thread_position_in_grid]])
+{
+    int y = int(g.y) + int(floor(top)), last = int(in.get_height()) - 1; float f = top - floor(top);
+    if (f < 0.002f) { out.write(in.read(uint2(g.x, clamp(y, 0, last))), g); return; }
+    float4 k = float4(-0.5f * f + f * f - 0.5f * f * f * f, 1 - 2.5f * f * f + 1.5f * f * f * f, 0.5f * f + 2 * f * f - 1.5f * f * f * f, 0.5f * f * f * f - 0.5f * f * f); float3 s = 0;
+    for (int i = 0; i < 4; i++) s += in.read(uint2(g.x, clamp(y - 1 + i, 0, last))).rgb * k[i];
+    out.write(float4(clamp(s, 0.0f, 1.0f), 1), g);
 }
 )";
 
@@ -176,7 +230,7 @@ static NSColor *curveColour(int c) { return c == 1 ? rgb(0xF0605A) : c == 2 ? rg
     auto pol = [&](double q, double rad) { double a = q * 140 * M_PI / 180; return NSMakePoint(c.x + sin(a) * rad, c.y - cos(a) * rad); };      // q = -1 .. 1, 0 = top
     auto disc = [&](double rad) { return [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(c.x - rad, c.y - rad, 2 * rad, 2 * rad)]; };
     auto arc = [&](double a, double b, double rad) { NSBezierPath *p = [NSBezierPath new]; int n = (int)fmax(2, fabs(b - a) * 70); for (int i = 0; i <= n; i++) { NSPoint m = pol(a + (b - a) * i / n, rad); if (i) [p lineToPoint:m]; else [p moveToPoint:m]; } p.lineCapStyle = NSLineCapStyleRound; p.lineJoinStyle = NSLineJoinStyleRound; return p; };
-    const RGB tone = t < 0 ? mixc({110, 165, 255}, {45, 115, 255}, -t) : mixc({255, 180, 75}, {255, 60, 60}, t); NSColor *col = tone.ns();      // his thermostat: less = blue, more = orange, then red
+    const RGB tone = t < 0 ? mixc({110, 165, 255}, {45, 115, 255}, -t) : mixc({255, 180, 75}, {255, 60, 60}, t); NSColor *col = tone.ns();      // my thermostat: less = blue, more = orange, then red
     // sizes (ring = 1): line 1.12, ticks from 1.23 to 2, every second one short and thin
     const int N = big ? 32 : 20; for (int i = -N; i <= N; i++) {
         const double q = i / (double)N, near_ = exp(-pow((q - t) / .10, 2)), up = near_ * (normal ? lift : .30 + .70 * lift); const bool lng = i % 2 == 0, lit = !normal && (t > 0 ? q > -.001 && q <= t + .001 : q < .001 && q >= t - .001);
