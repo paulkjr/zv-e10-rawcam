@@ -3,6 +3,7 @@ RawCam.app/
 shaders_original.metal
 # made by the app while it runs: your own settings, pictures and LUTs
 settings.json
+remote_key
 state.json
 command.json
 command.json.tmp

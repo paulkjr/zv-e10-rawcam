@@ -4,13 +4,33 @@
 
 **One USB cable. The RAW picture from the sensor goes live into your Mac and straight into OBS. The same app is a custom remote control for the camera, and it puts your LUT on the picture in real time.**
 
-From the factory, the ZV-E10 cannot do this. Its own USB streaming mode is a small, compressed webcam picture, and HDMI gives you a picture the camera has already finished. With a free Chinese plugin on the camera ([ZVE10-Plugin](https://github.com/nolan2628/ZVE10-Plugin) by nolan2628) and this app on the Mac, USB becomes a RAW input: 2016 x 1134 pixels, 30 pictures per second. **New in 0.2.0: 60 pictures per second**, with one more change to the plugin.
+From the factory, the ZV-E10 cannot do this. Its own USB streaming mode is a small, compressed webcam picture, and HDMI gives you a picture the camera has already finished. With a free Chinese plugin on the camera ([ZVE10-Plugin](https://github.com/nolan2628/ZVE10-Plugin) by nolan2628) and this app on the Mac, USB becomes a RAW input: 2016 x 1134 pixels, 30 pictures per second, or 60 with one more change to the plugin. **New in 0.3.0: the whole app on your iPad and iPhone.**
 
 I'm a DJ and I stream live. I wanted a better picture from the camera I already have, so I made this for myself. Now it is free for everybody.
 
 > **Read this first.** The plugin changes files on your camera. It is not from Sony and you do it at your own risk. It was tested on **one** ZV-E10 (firmware 2.03) and **one** Mac (M1 Pro). See [What you should know](#what-you-should-know).
 
-## New: 60 fps RAW over one USB cable
+## New: RawCam on your iPad and iPhone
+
+![RawCam on an iPad and an iPhone: the live picture with the tone curve, and the ISO dial](docs/devices.jpg)
+*A recorded clip and a pretend camera, only to show the pages. The same goes for the second picture*
+
+**See the live picture and change everything from the couch, the DJ booth or the other side of the room.** There is no app to install and no account. RawCam on the Mac serves the page itself, and Safari opens it.
+
+1. On the Mac, press the round button with the iPad and iPhone on the live picture and pick **At home**.
+2. Point the camera of your iPhone or iPad at the code and open the link.
+3. In Safari: Share, then **Add to Home Screen**. Now it has its own icon and opens full screen, like an app.
+
+* **The same five pages as on the Mac:** camera (ISO, shutter, f-stop, warmth, focus), picture, LUTs, looks and developer. They fit upright and sideways.
+* **Everything stays in step.** Turn the ISO on the iPhone, and the Mac and the iPad show it too.
+* **It does not slow the stream.** With my real camera at 60 and two test programs watching like an iPad and an iPhone, the Mac stayed at 60.0 pictures per second with 0 lost (a test of 25 seconds). The devices get 30 per second, to save Wi-Fi. If the line is slow, their picture gets smaller by itself.
+* **Away from home:** pick **Everywhere** and scan the new code. This needs [Tailscale](https://tailscale.com) on the Mac and on the phone (a private network between your own devices).
+
+![The camera page on an iPad and the light page on an iPhone](docs/devices2.jpg)
+
+**Who can use it:** it is off until you switch it on. *At home* only answers devices in your own network, *Everywhere* also your Tailscale network. The code holds a long random key, and without it there is no picture and no control. **So treat the code like a key and never show it on stream:** whoever has it and is in your network can see your camera and change it. **New code** throws every device out. At home the page is plain http, so use it only in a network you trust. Nothing goes through a cloud.
+
+## 60 fps RAW over one USB cable
 
 ![The Developer page: RAW at 60 fps, the button 60 without HDMI, and the latency bar](docs/sixty.jpg)
 *Only to show the page: this is a test copy of the app with a pretend camera, so the numbers in it are not measurements*
@@ -160,6 +180,8 @@ Press **Edit**, then **Add LUTs**, or put `.cube` files into a folder named `lut
 * **Never set the 120p movie settings while RAW runs.** My camera most likely crashed from it.
 * The app reads the picture and sets ISO, shutter, f-stop and focus. It writes nothing to the SD card. (One exception, only by script and off by default: `recordFor60=1` is my older way to 60, and it makes the camera record.) The camera's movie format goes to HD 30p for this (that is right for 60 too), and the plugin puts it back at the next start.
 * **Moving the focus by hand from the Mac** is built in, but not tested with the camera yet.
+* **The iPad and iPhone page only works while RawCam runs on the Mac.** You can use and star LUTs there, but you sort the folders on the Mac. On a long stream, set Auto-Lock on the device to Never, or the screen goes dark.
+* **I tested that page** in Apple's iPad and iPhone simulators. If something looks wrong on your device, please open an issue.
 * **A long stream of several hours is not tested yet.** Have a second camera or scene ready.
 * macOS has a photo helper (`ptpcamerad`) that grabs every camera. RawCam stops it for a moment to get the camera. It comes back by itself.
 * If the folder is on your Desktop or in Documents, macOS asks if RawCam may read it. The app waits for your answer.
@@ -171,6 +193,7 @@ Press **Edit**, then **Add LUTs**, or put `.cube` files into a folder named `lut
 * USB: the plugin's own commands (`0x9F01` to `0x9F09`) for the picture, `0x9F0A`, `0x9F0E` and `0x9F0F` of the changed plugin for temperature, 60 and the speed, Sony's normal PC Remote commands for the settings. All of it is in [`RawCam.mm`](RawCam.mm).
 * Picture: unpack Sony's RAW, noise filter over time, make colors out of the sensor dots, white balance, S-Gamut3.Cine and S-Log3, your LUT, tone curve, glow. All in 16-bit or 32-bit numbers until the last step.
 * Delay: the camera keeps a line of up to 45 pictures. A normal start can leave you 1.5 seconds behind, so RawCam measures it and restarts the stream until it is at the newest picture.
+* iPad and iPhone: a small web server inside the app ([`remote.h`](remote.h), port 4002) and one page ([`remote.html`](remote.html), [`remote.js`](remote.js)). No library and no cloud.
 * Scripts can control it: [`ctl.py`](ctl.py), for example `python3 ctl.py iso=640 shutter=160`.
 * The window is the design of my [Okie Motor](https://github.com/paulkjr/okie-motor) and [Okie Thermo Dial](https://github.com/paulkjr/okie-thermo-dial), drawn new for the Mac.
 
