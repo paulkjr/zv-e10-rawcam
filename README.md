@@ -143,7 +143,7 @@ Nobody can promise that it can't. The plugin changes files on the camera, and So
 
 ## Credits
 
-The hard part inside the camera is the work of **[nolan2628](https://github.com/nolan2628)**: [ZVE10-Plugin](https://github.com/nolan2628/ZVE10-Plugin) gets the RAW picture out, and without it none of this works. Please give the project a star. The 60 fps change is mine, so please don't ask them for help with it.
+The hard part inside the camera is the work of **[nolan2628](https://github.com/nolan2628)**: [ZVE10-Plugin](https://github.com/nolan2628/ZVE10-Plugin) gets the RAW picture out, and without it none of this works. Please give the project a star. The changes for 60 fps, sound at 60 and the Zone are mine, so please don't ask them for help with those.
 
 Also thanks to [LibRaw](https://www.libraw.org) (color numbers of the sensor), [Syphon](https://syphon.github.io), [libusb](https://libusb.info), and the fonts [Sora](https://github.com/sora-xor/sora-font) and [Manrope](https://github.com/googlefonts/manrope). The window is my own design, from [Okie Motor](https://github.com/paulkjr/okie-motor) and [Okie Thermo Dial](https://github.com/paulkjr/okie-thermo-dial).
 

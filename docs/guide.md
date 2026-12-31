@@ -131,4 +131,4 @@ python3 tools/make_test_clip.py test.RAW
 ./RawCam.app/Contents/MacOS/RawCam --play test.RAW
 ```
 
-This draws a made-up RAW clip with a neon triangle, a ball and a color chart, and plays it like a camera. Add `--tall` for a camera on its side (9:16).
+This draws a made-up RAW clip with a neon triangle, a ball and a color chart, and plays it like a camera. Add `--tall` for a camera on its side, and press **9:16** at the bottom of the picture.
