@@ -16,6 +16,8 @@ This is a change to **[nolan2628/ZVE10-Plugin](https://github.com/nolan2628/ZVE1
 
 The patch also has 13 new tests (they need no camera), and the maker's install tool speaks English in it.
 
+**Looking for the new screen with the wheel?** That is a second change on top of this one: [`screen/`](../screen).
+
 ## Build it
 
 You need Docker ([OrbStack](https://orbstack.dev) or [Docker Desktop](https://www.docker.com)):

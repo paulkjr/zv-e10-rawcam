@@ -18,3 +18,5 @@ luts/
 .DS_Store
 plugin/source/
 plugin/out/
+screen/source/
+screen/out/

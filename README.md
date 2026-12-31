@@ -53,6 +53,14 @@
 * **Straight into OBS** as a source, with the color already done.
 * **Open to the last line.** The picture is made in one file, [`shaders.metal`](app/shaders.metal). You can change it while it runs.
 
+## New: a screen of our own on the camera
+
+<p align="center">
+  <img src="docs/camera-screen.webp" width="620" alt="The new screen for the ZV-E10 in the demo: turning a wheel for color temperature and ISO, the menu, guide lines, and only the picture">
+</p>
+
+The camera gets its own main screen and menu, with a wheel for color temperature, ISO, shutter and f-stop. Turn it on the camera, and RawCam follows. **It is ready to read and to build, but it has not run on a real camera yet.** Mine is next. [What it does, and how to build it](screen)
+
 ## What makes it different
 
 | | Sony's USB streaming | HDMI | **RawCam** |
@@ -143,7 +151,7 @@ Nobody can promise that it can't. The plugin changes files on the camera, and So
 
 ## Credits
 
-The hard part inside the camera is the work of **[nolan2628](https://github.com/nolan2628)**: [ZVE10-Plugin](https://github.com/nolan2628/ZVE10-Plugin) gets the RAW picture out, and without it none of this works. Please give the project a star. The changes for 60 fps, sound at 60 and the Zone are mine, so please don't ask them for help with those.
+The hard part inside the camera is the work of **[nolan2628](https://github.com/nolan2628)**: [ZVE10-Plugin](https://github.com/nolan2628/ZVE10-Plugin) gets the RAW picture out, and without it none of this works. Please give the project a star. The changes for 60 fps, sound at 60, the Zone and the new screen are mine, so please don't ask them for help with those.
 
 Also thanks to [LibRaw](https://www.libraw.org) (color numbers of the sensor), [Syphon](https://syphon.github.io), [libusb](https://libusb.info), and the fonts [Sora](https://github.com/sora-xor/sora-font) and [Manrope](https://github.com/googlefonts/manrope). The window is my own design, from [Okie Motor](https://github.com/paulkjr/okie-motor) and [Okie Thermo Dial](https://github.com/paulkjr/okie-thermo-dial).
 

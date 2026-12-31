@@ -124,6 +124,8 @@ static std::atomic<int> bodyC10{-1}, cellC10{-1}; static std::atomic<double> liv
 static std::atomic<bool> quitting{false};
 static std::mutex statusMu; static std::string status = "starting";
 static std::atomic<uint32_t> camDrops{0}, lostSeq{0}, camSeq{0}, queued{0}; static std::atomic<int> oldBy{0};
+static const int64_t FSTOPS[] = {140, 160, 180, 200, 220, 250, 280, 320, 350, 400, 450, 500, 560, 630, 710, 800, 900, 1000, 1100, 1300, 1400, 1600};
+#include "link.h"
 static void setStatus(const std::string &s) {
     std::lock_guard<std::mutex> l(statusMu);
     if (s != status) say("[%s]", s.c_str());
@@ -218,7 +220,7 @@ struct Camera {
         }
         if (newer) say("camera settings: the newer connection");
         say(remote ? "camera settings: connected" : "camera settings: not available"); err.clear();
-        hasStream = can60(fl); hasSound = fl & (1u << 19); if (!cleanUp()) return false;
+        hasStream = can60(fl); hasSound = fl & (1u << 19); hasLink = fl & (1u << 20); link.start(); if (hasLink) { say("the wheel on the camera is connected"); for (int i = 0; i < 3; i++) if (!wheelAsk()) return false; } if (!cleanUp()) return false;
         if (!hdFirst()) return false;
         streaming = true;
         if (!ask(0x9F03, {3, 0})) return false;          // sensor RAW, we are the reader
@@ -341,6 +343,7 @@ struct Camera {
     // called between two pictures: one small thing at a time, so no picture is lost
     bool settings() {
         const bool fast = kind == FAST || via60;         // at 60 only ONE question fits between two calls, or the pictures come late
+        if (hasLink && !fast && now() - link.at > .25 && !wheelAsk()) return false;      // the wheel on the camera. At 60 its values go along with the pictures
         if (hasStatus && now() - tempAt > (via60 ? 11 : fast ? 30 : 5)) {           // the camera reads its sensors every 5 seconds
             tempAt = now(); if (cmd(0x9F0A, {0}, nullptr, 0, &rep) != 0x2001) { if (err.size() && err != "camera said no") return false; hasStatus = false; }
             else if (rep.size() >= 16 && u32(&rep[0]) == 0x5355565A) {
@@ -448,6 +451,9 @@ struct Camera {
         }
     }
     uint32_t waiting = 0, dropsSeen = 0;
+    bool hasLink = false; Link link;
+    bool wheelAsk() { link.at = now(); std::array<uint32_t, 5> p; for (auto &x : p) x = link.piece(); if (cmd(0x9F10, {p[0], p[1], p[2], p[3], p[4]}, nullptr, 0, &rep) != 0x2001) { if (err.size() && err != "camera said no") return false; err.clear(); hasLink = false; return true; }
+        if (rep.size() >= 20 && u32(&rep[0]) == 0x4B4C565A) for (int i = 1; i < 5; i++) link.hear(u32(&rep[4 * i])); return true; }
 #include "sixty.h"
     // pulls up to n frames. Which one is shown, and when, is up to the waiting line (feed.h)
     bool pull(uint32_t &lastSeq, bool &gotFrame) {
@@ -624,7 +630,6 @@ static const CGFloat PANELMIN = 380, FEEDMIN = 300, PANEL = 440, PANELLOW = 600,
 enum { BESIDE, ALONE, ONLY };      // the controls stand beside the picture. No room for both: the picture alone or only the controls, you pick with the round button (setting "small")
 struct Share { int way = ALONE; double pw = 0, k = 1; };      // their size in the window, and how small they are drawn
 static void fit(NSView *v, double x, double y, double w, double h, double k) { v.frame = NSMakeRect(round(x), round(y), w * k, h * k); [v setBoundsSize:NSMakeSize(w, h)]; }      // drawn for w x h, shown k times as big
-static const int64_t FSTOPS[] = {140, 160, 180, 200, 220, 250, 280, 320, 350, 400, 450, 500, 560, 630, 710, 800, 900, 1000, 1100, 1300, 1400, 1600};
 
 @interface Screen : NSView @property (weak) CALayer *pic; @property int turn; @property (nonatomic) bool grid; @property (copy) bool (^clicked)(double x, double y, bool twice); @property (copy) void (^scrolled)(NSEvent *e); @property (copy) bool (^pulled)(double dx, double dy, bool first); - (void)frames:(NSArray<NSArray<NSNumber *> *> *)list; - (NSRect)picRect; @end        // the viewfinder: keeps the picture's shape
 @implementation Screen { CAShapeLayer *lines, *ring, *corners, *arrows; NSPoint downAt; bool grabbed; NSArray<NSArray<NSNumber *> *> *marked; int markedTurn; NSRect markedIn; }
@@ -778,7 +783,7 @@ static NSString *const FAVS = @"Favorites";      // the first LUT folder
 - (void)applyKnobs { std::lock_guard<std::mutex> l(pmu); [self fillParams]; }
 - (void)fillParams {      // the caller holds the lock
     auto g = [&](NSString *k) { return [self->set[k] doubleValue]; };
-    colour(P, g(@"kelvin"), g(@"tint"), g(@"stops"));
+    colour(P, g(@"kelvin"), g(@"tint"), g(@"stops")); linkKelvin = (int)lround(g(@"kelvin"));
     P.look = [set[@"lutOn"] boolValue] ? g(@"look") : 0; { int ga = [set[@"gamma"] intValue], co = [set[@"gamut"] intValue]; if (ga <= GA_AUTO || ga > GA_HLG) { const bool n = [set[@"normal"] boolValue]; ga = n ? GA_709 : GA_SLOG3; co = n ? CO_709 : CO_CINE; } gammaNow = ga; colourNow = MIN(3, MAX(0, co)); P.normal = gammaNow == GA_709 && colourNow == CO_709; }
     P.nr = g(@"noise"); P.sharp = g(@"sharp"); P.sat = g(@"sat"); P.shadows = g(@"shadows"); P.highs = g(@"highs"); P.blacks = g(@"blacks"); P.contrast = g(@"contrast"); P.hue = g(@"hue") * M_PI / 180;
     if (straight(curves)) curveBuf = nil; else { std::vector<float> t = curveTable(curves, CURVE_N); curveBuf = [dev newBufferWithBytes:t.data() length:t.size() * 4 options:MTLResourceStorageModeShared]; }
@@ -1751,11 +1756,13 @@ static CGPoint fakeAt; static double fakeT;
     static bool fake = NSProcessInfo.processInfo.environment[@"RAWCAM_FAKE"] != nil; if (fake) [self fakeCamera];
     if (meter && shared.way != ONLY && meter.hidden != (![set[@"meter"] intValue] || now() - ears.heard > 1.5)) [self placeMeter];
     if (screen) [self drawFrames];
+    if (const int k = linkWarm.exchange(-1); k > 0) { const Knob &w = [self knob:@"kelvin"]; set[@"kelvin"] = @(fmin(w.hi, fmax(w.lo, k))); [self changed]; }      // turned on the camera
     if (kindOff.exchange(false)) { std::string why; { std::lock_guard<std::mutex> l(noteMu); why = fullNote; } [self rawKind:PACKED]; std::lock_guard<std::mutex> l(noteMu); fullNote = why; }      // the camera part gave up on full or wide RAW
     static int fits = PACKED; if (fits != kindNow) { fits = kindNow; [self latencyFits]; }
     if (win) [self readCommand];
     double t = now(), dt = t - lastT; if (dt < 0.2) return; std::string st; { std::lock_guard<std::mutex> l(statusMu); st = status; }
     uint32_t sq = camSeq; static double cam_ = 0, out = 0; double c1 = sq > lastSeqShown ? (sq - lastSeqShown) / dt : 0, o1 = (shown - lastShown) / dt; cam_ = cam_ * 0.7 + c1 * 0.3; out = out * 0.7 + o1 * 0.3; fpsIn = cam_; fpsOut = out;
+    { NSString *n = [set[@"lutOn"] boolValue] && [set[@"lut"] isKindOfClass:NSString.class] && [set[@"lut"] length] ? [self lutTitle:set[@"lut"]] : @""; NSData *d = [n dataUsingEncoding:NSASCIIStringEncoding allowLossyConversion:YES]; linkName(std::string((const char *)d.bytes, d.length)); }      // the wheel on the camera shows it
     lastSeqShown = sq; lastShown = shown; lastT = t; bool live = st == "live"; int old = oldBy.load() + (int)queued.load(); worstMs = fmax(worstMs * 0.98, lagMs);
     if (win) {
         bool late = old > 1, slow = out < (is60(kindNow) ? 54 : 27);
