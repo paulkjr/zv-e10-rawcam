@@ -53,6 +53,8 @@
     // Order out: button up - wait until it does not record - RAW mode off - old movie setting - normal way again.
     // While it records nothing may change the RAW size (0x9F09 with 2): the camera crashed after that.
     // If this program dies in between, the camera records on. So a small file says "the button was pressed by RawCam", and the next connection lets it go.
+    // The sound: a plugin with INFO bit 19 puts it behind every picture when it is asked to (bit 1). Always TAIL bytes: "ZVSN", bytes of sound, number, 0, sound
+    enum { TAIL = 3392 }; bool hasSound = false; uint32_t tailNo = 0, tailsLost = 0; uint32_t goOn() const { return (went ? 1u : 0u) | (hasSound && soundWant ? 2u : 0u); }
     bool hasStream = false, onAir = false, went = false; int64_t movieNow = -1; double stopAsk = 0; uint64_t lookBefore = 0; uint32_t twice = 0;
     std::string noteFile() const { return homeDir + "/recording_for_60"; }
     void remember(int64_t movie) { if (FILE *f = fopen(noteFile().c_str(), "w")) { fprintf(f, "%lld\n", movie); fclose(f); } onAir = true; }
@@ -107,10 +109,10 @@
         if (!untilCard(1, 6)) { if (err.size()) return false; toPacked("the camera did not start to record. Is there room on the card?"); return leave60(true); }
         say("the camera records to its card at 60, the picture is the middle of it"); kind = kindNow = FAST; kindAt = now(); went = false; lostSeq = 0; oldBy = 0; queued = 0; mail.period = 1001.0 / 60000; mail.forget(); return true;
     }
-    static uint32_t callSize() { return 120; }
+    uint32_t callSize() const { return via60 ? tracking ? 10 : 20 : 120; }      // while waiting short calls cost nothing, and a click reaches the camera in a third of a second (while the camera tracks: a sixth, so its frame moves along). During a recording long ones, or pictures get lost
     static bool can60(uint32_t flags) { return flags & (1u << 17); }
     bool readied60() { return true; }
-    bool ask60(uint32_t n) { if (via60) return send(0x9F0E, {n, (went ? 1u : 0u) | 3u << 4, 4000 | 30u << 24, 0}); return send(0x9F0E, {n, (went ? 1u : 0u) | 3u << 4 | FX / 32u << 16 | FW / 32u << 24, 4000 | 30u << 24, FY << 16 | FH}); }
+    bool ask60(uint32_t n) { if (via60) return send(0x9F0E, {n, goOn() | 3u << 4, 4000 | 30u << 24, 0}); return send(0x9F0E, {n, goOn() | 3u << 4 | FX / 32u << 16 | FW / 32u << 24, 4000 | 30u << 24, FY << 16 | FH}); }
     // the closing words. true = it can go on without a hole
     bool closing60(const uint8_t *q, uint32_t n, uint32_t asked) {
         if (n < 72 || u32(q) != 0x5453565A) return false; const int why = (int)u32(q + 4); const uint32_t sent = u32(q + 8), out = u32(q + 12), fresh = u32(q + 16), worst = u32(q + 32);
@@ -121,12 +123,13 @@
     // One call = 2 seconds of pictures, every one goes on at once. Between two calls the camera needs about 45 ms longer (before an answer its copying
     // must rest), and it catches up only 1.5 ms per picture. So few long calls. While a setting waits 60: shorter ones fall behind (30 in a row lost pictures)
     bool pull60(uint32_t &lastSeq, bool &gotFrame) {
-        gotFrame = false; bool todo = focusMove != 0; for (auto &w : camWant) todo |= w >= 0; const uint32_t n = todo ? 60 : callSize(); if (!ask60(n)) return false; bool on = false; const uint32_t w = via60 ? W : FW, hh = via60 ? H : FH;
+        gotFrame = false; soundCan = hasSound; bool todo = focusMove != 0; for (auto &w : camWant) todo |= w >= 0; const uint32_t n = todo ? std::min(60u, callSize()) : callSize(); if (!ask60(n)) return false; bool on = false; const uint32_t w = via60 ? W : FW, hh = via60 ? H : FH;
         for (;;) {
             const uint32_t len = container(); if (!len) return false; const uint8_t *q = buf.data() + 12; const uint16_t what = u16(buf.data() + 4);
             if (what == 3) { if (u16(buf.data() + 6) != 0x2001) return fail("the camera refused 60"); went = on; return true; }
             if (what != 2) return fail("lost sync"); if (len < 4096) { on = closing60(q, len - 12, n); continue; }
-            if (u32(q) != 0x4655565A || u32(q + 12) != w || u32(q + 16) != hh || u32(q + 40) != w * hh || len != 64 + w * hh) return fail("broken picture at 60");
+            if (u32(q) != 0x4655565A || u32(q + 12) != w || u32(q + 16) != hh || u32(q + 40) != w * hh || len != 64 + w * hh + (hasSound && u32(q + 48) & 0x400 ? TAIL : 0)) return fail("broken picture at 60");
+            if (len > 64 + w * hh) { const uint8_t *s = q + 52 + w * hh; const uint32_t m = u32(s + 4); if (u32(s) != 0x4E53565A || m > TAIL - 16) return fail("broken sound at 60"); if (tailNo && u32(s + 8) != tailNo + 1) tailsLost++; tailNo = u32(s + 8); if (m) ears.put(s + 16, m); }
             const uint32_t seq = u32(q + 24); if (lastSeq && seq == lastSeq) { say("60: the same picture twice"); continue; } if (lastSeq && seq > lastSeq + 1) lostSeq += seq - lastSeq - 1;
             const uint64_t look = lookOf(q + 52); if (look == lookBefore) { twice++; if (twice < 20 || twice % 100 == 0) say("60: picture %u is a copy of the one before (%u so far)", seq, twice); } lookBefore = look;
             lastSeq = seq; gotFrame = true; if (kind != PACKED) { camSeq = seq; mail.put(q + 52, kind, seq); } else { camSeq = seq / 2; if (!(seq & 1)) mail.put(q + 52, PACKED, seq / 2); }

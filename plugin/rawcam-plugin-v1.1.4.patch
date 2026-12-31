@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 513a340be630495c9faacc414124854831864cd2..c9c459f0da86448c844f9526a0f94155b86ae376 100644
+index 513a340be630495c9faacc414124854831864cd2..3d81c7455c2c70f6d900938c480b8a4d1aabbc72 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -307,6 +307,9 @@ if(ZVP_EFF_FEAT_CRAW)
@@ -46,7 +46,7 @@ index 513a340be630495c9faacc414124854831864cd2..c9c459f0da86448c844f9526a0f94155
 +        target_compile_definitions(test_zvp_usb_stream PRIVATE ${ZVP_FEAT_DEFS})
 +        target_compile_options(test_zvp_usb_stream PRIVATE -Wno-format-extra-args)
 +        target_link_libraries(test_zvp_usb_stream PRIVATE pthread dl m)
-+        foreach(part plugin plugin_session)
++        foreach(part plugin plugin_session plugin_sound)
 +            add_test(NAME zvp_usb_stream_${part} COMMAND test_zvp_usb_stream ${part})
 +            set_tests_properties(zvp_usb_stream_${part} PROPERTIES TIMEOUT 100)
 +        endforeach()
@@ -75,15 +75,17 @@ index c538986e6e676418d45af0904923fd24dc7792c7..e5a2846d1c9c0e9c1c235e9a2d7e82c9
  
  /* 纯逻辑 / 封装计算函数 */
 diff --git a/include/zvp_runtime.h b/include/zvp_runtime.h
-index d0101e4dc42a71b2f8070f753fcb4b7cdc8ab75c..846dd8150a3cecd7118ed9cb31711fa1bd39b099 100644
+index d0101e4dc42a71b2f8070f753fcb4b7cdc8ab75c..145a230611f5fa243a7842f26791899eb4c37a60 100644
 --- a/include/zvp_runtime.h
 +++ b/include/zvp_runtime.h
-@@ -189,6 +189,14 @@ bool zvp_bridge_picture_profile_read(int *out_pp);
+@@ -189,6 +189,16 @@ bool zvp_bridge_picture_profile_read(int *out_pp);
  bool zvp_bridge_picture_profile_apply(int pp);
  /* 按功能 ID 读取 PP 子项（影像元数据 sidecar 用）。 */
  bool zvp_bridge_pp_value_read(int func_id, int *out_value);
 +/* RawCam REMOTE: the same with negative values too, and setting one. Screen thread only. */
 +bool zvp_bridge_pp_value_raw(int func_id, int32_t *out_value);
++bool zvp_bridge_focus_read(int32_t *out); /* RawCam: the camera's own focus area, 2 x ZVP_FOCUS_KINDS words */
++bool zvp_bridge_focus_set(uint32_t kind, int value);
 +bool zvp_bridge_pp_value_set(int func_id, int value);
 +/* RawCam REMOTE (zvp_entry.c): the last real touch on the camera's screen, and one of our own */
 +typedef struct zvp_touch_seen { int32_t dev; uint32_t w[6]; uint32_t which, count; } zvp_touch_seen_t;
@@ -93,7 +95,7 @@ index d0101e4dc42a71b2f8070f753fcb4b7cdc8ab75c..846dd8150a3cecd7118ed9cb31711fa1
  
  /* 原厂 WB 状态。shift_ab/shift_gm 为 1/1000 步，范围 -1000..+1000。 */
  typedef struct zvp_wb_state {
-@@ -551,6 +559,7 @@ typedef struct zvp_runtime {
+@@ -551,6 +561,7 @@ typedef struct zvp_runtime {
      bool temp_valid;
      int  temp_box_c10;   /* 机身温度 °C×10，-1 无效 */
      int  temp_batt_c10;  /* 电池温度 °C×10，-1 无效 */
@@ -354,10 +356,10 @@ index 0000000000000000000000000000000000000000..93785a8baea4be7d736fd995e961bfe6
 +
 +#endif /* ZVP_USB_DIRECT_H */
 diff --git a/include/zvp_usb_rec.h b/include/zvp_usb_rec.h
-index 0ea7c95ab0a94ab1d3908c543ff6e9d18aa641b7..14c6bae577ee52c77af0448e17abf9afc65686c9 100644
+index 0ea7c95ab0a94ab1d3908c543ff6e9d18aa641b7..1f8719a458f8767c15651cecf8d6be763168b141 100644
 --- a/include/zvp_usb_rec.h
 +++ b/include/zvp_usb_rec.h
-@@ -23,6 +23,71 @@ extern "C" {
+@@ -23,6 +23,91 @@ extern "C" {
  #define ZVP_USB_REC_OP_COLOR_SHM   0x9F08u /* 只读导出色彩 zvp_color_shm_t (0x04720000) */
  #define ZVP_USB_REC_OP_REC_CTRL    0x9F09u /* 纯 USB 外录启停控制 (p0=1启录/0停录, p1=1无压/0硬件cRAW) */
  
@@ -377,7 +379,7 @@ index 0ea7c95ab0a94ab1d3908c543ff6e9d18aa641b7..14c6bae577ee52c77af0448e17abf9af
 +
 +/* RawCam STREAM: up to 60 RAW pictures per second, without a hole between two calls (zvp_usb_stream.h). Needs INFO flag bit 17.
 + *   p0 = how many pictures (1..600)
-+ *   p1 = bit 0 go on after the last call, bits 4..7 threads, bits 8..11 places (0 = 3), bits 16..23 first column / 32, bits 24..31 columns / 32 (0 = all)
++ *   p1 = bit 0 go on after the last call, bit 1 sound behind every picture (zvp_usb_stream.h, INFO flag bit 19), bits 4..7 threads, bits 8..11 places (0 = 3), bits 16..23 first column / 32, bits 24..31 columns / 32 (0 = all)
 + *   p2 = longest time in ms (at most 20000) | how many pictures behind are allowed << 24 (0 = 30)
 + *   p3 = first line << 16 | lines (0 = all)
 + * Each picture is one USB transfer: 12 B PTP + 52 B "ZVUF" + lines. At the end one transfer with ZVP_STREAM_WORDS words:
@@ -401,14 +403,33 @@ index 0ea7c95ab0a94ab1d3908c543ff6e9d18aa641b7..14c6bae577ee52c77af0448e17abf9af
 + *   p0 = 1  read values: p1 = first number | how many << 16 (at most ZVP_REMOTE_MAX_READ). ZVP_REMOTE_NOTHING = not there
 + *   p0 = 2  set one value: p1 = number << 16 | value. Then the value read back (it can be one step late)
 + *   p0 = 3  tap: p1 = column (0..639) << 16 | row (0..479), as the camera's screen sees them
-+ *   p0 = 4  the last real touch: device, 6 words of the event, which function, touches seen */
++ *   p0 = 4  the last real touch: device, 6 words of the event, which function, touches seen
++ *   p0 = 5  the camera's own focus area, ZVP_FOCUS_WORDS words: for every ZVP_FOCUS_* what is set and what counts now, then
++ *           ZVP_REMOTE_IS_*. ZVP_REMOTE_NOTHING = the camera does not tell. Only when p0 = 0 says ZVP_REMOTE_CAN_FOCUS
++ *   p0 = 6  set one of them: p1 = ZVP_FOCUS_* << 16 | value. Then the same words as 5 (they can be one step late) */
 +#define ZVP_USB_REC_OP_REMOTE      0x9F0Du
 +#define ZVP_REMOTE_ABOUT           0u
 +#define ZVP_REMOTE_READ            1u
 +#define ZVP_REMOTE_SET             2u
 +#define ZVP_REMOTE_TAP             3u
 +#define ZVP_REMOTE_TOUCH_SEEN      4u
++#define ZVP_REMOTE_FOCUS           5u
++#define ZVP_REMOTE_FOCUS_SET       6u
 +#define ZVP_REMOTE_MAX_READ        128u
++/* what can be asked and set there, with the numbers of the camera's own program (libObj.so 2.03, order 22 and question 24 of model 11) */
++#define ZVP_FOCUS_MODE             0u           /* which focus area, 1..12 */
++#define ZVP_FOCUS_ZONE             1u           /* place of the Zone, 1..9 */
++#define ZVP_FOCUS_SPOT             2u           /* size of the Flexible Spot, 0..2 */
++#define ZVP_FOCUS_WIDE3            3u           /* older "semi wide" area: place 1..3 */
++#define ZVP_FOCUS_WIDE_NUM         4u           /* the same as a plain number, 0..14 */
++#define ZVP_FOCUS_KINDS            5u
++#define ZVP_FOCUS_WORDS            (2u * ZVP_FOCUS_KINDS + 1u)
++static inline bool zvp_focus_value_ok(uint32_t kind, uint32_t value) /* only what the camera's own order takes */
++{
++    return kind == ZVP_FOCUS_MODE ? value >= 1u && value <= 12u : kind == ZVP_FOCUS_ZONE ? value >= 1u && value <= 9u :
++           kind == ZVP_FOCUS_SPOT ? value <= 2u : kind == ZVP_FOCUS_WIDE3 ? value >= 1u && value <= 3u :
++           kind == ZVP_FOCUS_WIDE_NUM && value <= 14u;
++}
 +#define ZVP_REMOTE_WORDS           (ZVP_REMOTE_MAX_READ + 1u)
 +#define ZVP_REMOTE_NOTHING         ((int32_t)0x80000000)
 +#define ZVP_REMOTE_LAST_ID         745u         /* highest number the camera knows */
@@ -418,6 +439,7 @@ index 0ea7c95ab0a94ab1d3908c543ff6e9d18aa641b7..14c6bae577ee52c77af0448e17abf9af
 +#define ZVP_REMOTE_SET_MAX         255
 +#define ZVP_REMOTE_CAN_PP          (1 << 0)
 +#define ZVP_REMOTE_CAN_TAP         (1 << 1)     /* a real touch was seen, so we know what one looks like */
++#define ZVP_REMOTE_CAN_FOCUS       (1 << 2)     /* 5 and 6 are there: the camera's order for the focus area is the one we know */
 +#define ZVP_REMOTE_IS_MENU         (1 << 8)
 +#define ZVP_REMOTE_IS_PLAYBACK     (1 << 9)
 +#define ZVP_REMOTE_IS_RECORDING    (1 << 10)
@@ -429,7 +451,7 @@ index 0ea7c95ab0a94ab1d3908c543ff6e9d18aa641b7..14c6bae577ee52c77af0448e17abf9af
  #define ZVP_USB_REC_PTP_TYPE_CMD   1u
  #define ZVP_USB_REC_PTP_TYPE_DATA  2u
  #define ZVP_USB_REC_PTP_TYPE_RESP  3u
-@@ -43,6 +108,7 @@ extern "C" {
+@@ -43,6 +128,7 @@ extern "C" {
  #define ZVP_USB_REC_ENC_UYVY           0x59565955u
  
  #define ZVP_USB_REC_START_FLAG_PACK12  (1u << 0) /* p1 bit0: 实时紧密打包为 12-bit Bayer (2px -> 3B) */
@@ -437,7 +459,7 @@ index 0ea7c95ab0a94ab1d3908c543ff6e9d18aa641b7..14c6bae577ee52c77af0448e17abf9af
  #define ZVP_USB_REC_START_SHIFT_MASK   0x0Fu
  #define ZVP_USB_REC_START_SHIFT_OFFSET 8u        /* p1 bits[11:8]: 右移位数 0..15 (默认 0) */
  #define ZVP_USB_REC_INFO_FLAG_PACK12      (1u << 4) /* OP_INFO flags bit4: 固件支持 12-bit 实时打包 */
-@@ -52,8 +118,33 @@ extern "C" {
+@@ -52,8 +138,34 @@ extern "C" {
  #define ZVP_USB_REC_INFO_FLAG_W0_UNCOMP   (1u << 12) /* OP_INFO flags bit12: 相机当前选择无压真 12-bit (bit8..11 为 craw->mode) */
  #define ZVP_USB_REC_INFO_FLAG_W0_OG24P    (1u << 13) /* OP_INFO flags bit13: 3:2 片门当前为 24P (BINNING_24P) */
  
@@ -447,6 +469,7 @@ index 0ea7c95ab0a94ab1d3908c543ff6e9d18aa641b7..14c6bae577ee52c77af0448e17abf9af
 +#define ZVP_USB_REC_INFO_FLAG_REMOTE      (1u << 16) /* OP_INFO flags bit16: OP_REMOTE is there */
 +#define ZVP_USB_REC_INFO_FLAG_STREAM      (1u << 17) /* OP_INFO flags bit17: OP_STREAM is there */
 +#define ZVP_USB_REC_INFO_FLAG_SPEED       (1u << 18) /* OP_INFO flags bit18: OP_SPEED can be used now */
++#define ZVP_USB_REC_INFO_FLAG_SOUND       (1u << 19) /* OP_INFO flags bit19: OP_STREAM can send the sound too */
 +#define ZVP_USB_REC_FRAME_FLAG_DIRECT     (1u << 1) /* layout_flags: sent without a copy */
 +#define ZVP_USB_REC_FRAME_FLAG_PREV_LATE  (1u << 2) /* layout_flags: the picture before was written over */
 +
@@ -471,7 +494,7 @@ index 0ea7c95ab0a94ab1d3908c543ff6e9d18aa641b7..14c6bae577ee52c77af0448e17abf9af
  typedef struct zvp_usb_rec_frame_hdr {
      uint32_t magic;       /* ZVP_USB_REC_FRAME_MAGIC ("ZVUF") */
      uint32_t rec_state;   /* 相机录像状态 (0=待机, 非0=录制中) */
-@@ -143,6 +234,15 @@ typedef struct zvp_usb_rec_ctx {
+@@ -143,6 +255,15 @@ typedef struct zvp_usb_rec_ctx {
      int (*get_og_cb)(void *user);
      void *og_user;
  
@@ -487,7 +510,7 @@ index 0ea7c95ab0a94ab1d3908c543ff6e9d18aa641b7..14c6bae577ee52c77af0448e17abf9af
      zvp_usb_rec_log_fn_t log_fn;
  } zvp_usb_rec_ctx_t;
  
-@@ -174,6 +274,14 @@ void zvp_usb_rec_attach_opengate_cb(zvp_usb_rec_ctx_t *ctx,
+@@ -174,6 +295,14 @@ void zvp_usb_rec_attach_opengate_cb(zvp_usb_rec_ctx_t *ctx,
                                      int (*set_cb)(void *user, uint8_t og_preset),
                                      int (*get_cb)(void *user),
                                      void *user);
@@ -504,10 +527,10 @@ index 0ea7c95ab0a94ab1d3908c543ff6e9d18aa641b7..14c6bae577ee52c77af0448e17abf9af
  void zvp_usb_rec_shutdown(zvp_usb_rec_ctx_t *ctx);
 diff --git a/include/zvp_usb_stream.h b/include/zvp_usb_stream.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..47cc0cab60f2e0a5bb74ce7527af4be54d625cf5
+index 0000000000000000000000000000000000000000..673e3016ab178b9d1eaeaa81b270953d9b6c4042
 --- /dev/null
 +++ b/include/zvp_usb_stream.h
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,64 @@
 +#ifndef ZVP_USB_STREAM_H
 +#define ZVP_USB_STREAM_H
 +/* RawCam: 60 pictures per second. Copies the middle of every RAW picture into the USB buffer with several threads and sends at the same time.
@@ -520,12 +543,19 @@ index 0000000000000000000000000000000000000000..47cc0cab60f2e0a5bb74ce7527af4be5
 +#define ZVP_STREAM_W 2016u
 +#define ZVP_STREAM_H 1134u
 +#define ZVP_STREAM_PLACES 4u /* pictures in the USB buffer at the same time, at most */
++/* Sound: a tail behind every picture, in the room that is free there anyway, so the pictures stay where they are. Always the same length:
++ * magic "ZVSN", bytes of sound, number of the tail, 0, then the sound (48 kHz, stereo, 16 bit), the rest is not used. */
++#define ZVP_STREAM_TAIL       3392u
++#define ZVP_STREAM_TAIL_HEAD  16u
++#define ZVP_STREAM_TAIL_MAGIC 0x4E53565Au
++#define ZVP_STREAM_HAS_TAIL   0x400u /* in the layout word of the picture */
 +
 +typedef struct {
 +    void *(*sym)(const char *name);
 +    int  (*send_start)(void *buf, uint32_t len);
 +    int  (*send_wait)(void);
 +    int  (*alive)(void);                         /* 0: the cable is out, come back at once */
++    uint32_t (*sound)(uint8_t *to, uint32_t most); /* the next piece of sound, oldest first. NULL = none */
 +    uint8_t *buf; uint32_t buf_pa, buf_bytes;    /* the whole USB buffer */
 +    uint32_t rx_at, tx_at, spare_at, part;       /* parts of the buffer that are not ours, each of `part` bytes: where the next command arrives, where the answers are written, and where the one after that may arrive */
 +    uint32_t tid, opcode;                        /* for the header of every answer */
@@ -543,6 +573,7 @@ index 0000000000000000000000000000000000000000..47cc0cab60f2e0a5bb74ce7527af4be5
 +    uint32_t usb_rank;                           /* the same for usb_tid, only while pictures are sent */
 +    uint32_t copy_rank, send_rank;               /* 0 = as it is, 1 = normal, 2.. = real-time with this number minus 1. Only our own threads */
 +    uint32_t limit_ms, col0, cols, line0, lines; /* cols, lines: 0 = up to the end */
++    uint32_t sound;                              /* 1 = sound behind every picture */
 +} zvp_stream_ask_t;
 +
 +typedef enum {
@@ -564,6 +595,94 @@ index 0000000000000000000000000000000000000000..47cc0cab60f2e0a5bb74ce7527af4be5
 +void zvp_usb_stream_rest(void);                  /* another command has come: stop writing into the USB buffer, now. The next call copies the waiting pictures again */
 +void zvp_usb_stream_forget(void);                /* the next call starts anew */
 +#endif
+diff --git a/src/hal/hal_sony_model.c b/src/hal/hal_sony_model.c
+index a920b2e966ffe064d3c59c8675198e3ce71ab9ac..54271b73de714b9b690dcd01e69fa77f1ddd927a 100644
+--- a/src/hal/hal_sony_model.c
++++ b/src/hal/hal_sony_model.c
+@@ -407,6 +407,59 @@ bool zvp_hal_model_query_int(int model_id, int info_id, unsigned long key, int *
+ #endif
+ }
+ 
++int zvp_hal_model_query_ints(int model_id, int info_id, size_t n, const unsigned long *keys, int *vals, bool *ok)
++{
++#if defined(ZVP_HOST_TEST)
++    (void)model_id;
++    (void)info_id;
++    (void)keys;
++    (void)vals;
++    for (size_t i = 0u; i < n; ++i) ok[i] = false;
++    return 0;
++#else
++    for (size_t i = 0u; i < n; ++i) ok[i] = false;
++    if (!zvp_hal_sony_ensure_syms()) {
++        return 0;
++    }
++    uint32_t list_buf[8];
++    memset(list_buf, 0, sizeof(list_buf));
++    s_sony_syms.plist_ctor(list_buf, 0u);
++    int there = 0;
++    if (s_sony_syms.get_model_info(model_id, info_id, list_buf, NULL) != 0) {
++        for (size_t i = 0u; i < n; ++i) {
++            ok[i] = sony_read_plist_int(list_buf, keys[i], &vals[i]);
++            there += ok[i] ? 1 : 0;
++        }
++    }
++    s_sony_syms.plist_dtor(list_buf);
++    return there;
++#endif
++}
++
++bool zvp_hal_focus_area_known(void)
++{
++#if defined(ZVP_HOST_TEST)
++    return false;
++#else
++    /* first bytes of the function behind order 22 of the camera model. libObj.so, firmware 2.03 */
++    static const uint8_t k_code[28] = {
++        0x2D, 0xE9, 0xF0, 0x4F, 0x89, 0x46, 0xD7, 0xB0, 0xDF, 0xF8, 0xEC, 0x1B, 0x16, 0x46,
++        0x04, 0xAF, 0x00, 0x22, 0x05, 0x46, 0x98, 0x46, 0x07, 0xF1, 0x38, 0x00, 0x79, 0x44 };
++    static int known = -1;
++    if (known < 0) {
++        const uint8_t *a = (const uint8_t *)((uintptr_t)zvp_hal_find_sym("ModelCameraToInstance", "/usr/lib/libObj.so") & ~(uintptr_t)1u);
++        const uint8_t *m = (const uint8_t *)((uintptr_t)zvp_hal_find_sym("_ZN13BackupManager9Bkup_ReadEiPv", "/usr/lib/libObj.so") & ~(uintptr_t)1u);
++        if (!a || !m) {
++            return false; /* not loaded yet: ask again next time */
++        }
++        /* the distance to a far function first: only our firmware has it, and then the bytes below are inside the library too */
++        known = m - a == 0x168320 - 0x4DC230 && memcmp(a + 0x48D48u, k_code, sizeof(k_code)) == 0 ? 1 : 0;
++        zvp_logf("[focus] order for the focus area: %s", known ? "known" : "NOT the one we know");
++    }
++    return known == 1;
++#endif
++}
++
+ bool zvp_hal_model_query_int_via(bool prefer_widget, int model_id, int info_id,
+                                  unsigned long key_num, unsigned long key_den,
+                                  int *out_rc, uint32_t *out_numer, uint32_t *out_denom)
+diff --git a/src/hal/zvp_hal.h b/src/hal/zvp_hal.h
+index 826a9f7cf9abcfb97793793d8e8471e462bd712a..69f8f13a22ad87b9893c4b34edb9db8504776db2 100644
+--- a/src/hal/zvp_hal.h
++++ b/src/hal/zvp_hal.h
+@@ -91,6 +91,8 @@ void     zvp_hal_m4root_baseline_mark(zvp_clip_baseline_t *base, const char *ste
+ #define ZVP_SONY_EXEC_REMOTE_CAP      7u
+ #define ZVP_SONY_EXEC_REMOTE_REL      8u
+ #define ZVP_SONY_EXEC_FOCUS_MODE      14u
++#define ZVP_SONY_EXEC_FOCUS_AREA      22u   /* RawCam: the menu's own order for the focus area */
++#define ZVP_SONY_INFO_FOCUS_AREA      24
+ #define ZVP_SONY_EXEC_WPH_FOCUS_DRV   25u
+ 
+ #define ZVP_SONY_PKEY_MANUAL_LEVEL    0x12006011u
+@@ -125,6 +127,10 @@ bool  zvp_hal_has_model_get_info(void);
+ void  zvp_hal_cache_update_i(int item_id, int val);
+ 
+ bool  zvp_hal_model_query_int(int model_id, int info_id, unsigned long key, int *out_val);
++/* RawCam: one question, many values. Returns how many were there; ok[i] says which */
++int   zvp_hal_model_query_ints(int model_id, int info_id, size_t n, const unsigned long *keys, int *vals, bool *ok);
++/* RawCam: the order for the focus area is the function we know (compared byte by byte) */
++bool  zvp_hal_focus_area_known(void);
+ bool  zvp_hal_model_query_int_via(bool prefer_widget, int model_id, int info_id,
+                                   unsigned long key_num, unsigned long key_den,
+                                   int *out_rc, uint32_t *out_numer, uint32_t *out_denom);
 diff --git a/src/zvp_capture_probe.c b/src/zvp_capture_probe.c
 index b9f417d4c1bdc4a91e134154a6d621187082a6b8..3b95b125f846c7e97e372aebb894af94354a1bab 100644
 --- a/src/zvp_capture_probe.c
@@ -710,10 +829,10 @@ index 792d30a5c19de251e2a84e4743a12da9b21ca571..036b124ff134050b56a2cab31b845ac9
  #endif
          __atomic_store_n(&g_rt.suspend_enter_ms, zvp_monotonic_ms(), __ATOMIC_RELEASE);
 diff --git a/src/zvp_modules.c b/src/zvp_modules.c
-index d93ecbb34675b99ea9ca74ac1b3c7b543fc4526f..55e8e7d76ed9df88cbc4f6f5039ffee981828284 100644
+index d93ecbb34675b99ea9ca74ac1b3c7b543fc4526f..2e0bf6380826d7f6c433594cc1591a8eee77f58a 100644
 --- a/src/zvp_modules.c
 +++ b/src/zvp_modules.c
-@@ -1517,6 +1517,71 @@ static int usb_rec_get_og_cb(void *user)
+@@ -1517,6 +1517,84 @@ static int usb_rec_get_og_cb(void *user)
  }
  #endif
  
@@ -740,7 +859,8 @@ index d93ecbb34675b99ea9ca74ac1b3c7b543fc4526f..55e8e7d76ed9df88cbc4f6f5039ffee9
 +        zvp_entry_touch_seen(&t);
 +        int pp = -1;
 +        bool can = zvp_bridge_picture_profile_read(&pp);
-+        out[0] = (can ? ZVP_REMOTE_CAN_PP : 0) | (t.count != 0u ? ZVP_REMOTE_CAN_TAP : 0);
++        out[0] = (can ? ZVP_REMOTE_CAN_PP : 0) | (t.count != 0u ? ZVP_REMOTE_CAN_TAP : 0) |
++                 (zvp_hal_focus_area_known() ? ZVP_REMOTE_CAN_FOCUS : 0);
 +        out[1] = (ss.camera_menu ? ZVP_REMOTE_IS_MENU : 0) | (ss.playback ? ZVP_REMOTE_IS_PLAYBACK : 0) |
 +                 (ss.recording ? ZVP_REMOTE_IS_RECORDING : 0);
 +        out[2] = can ? pp : -1;
@@ -766,7 +886,19 @@ index d93ecbb34675b99ea9ca74ac1b3c7b543fc4526f..55e8e7d76ed9df88cbc4f6f5039ffee9
 +        }
 +        return any ? (int)b : ZVP_REMOTE_E_NOT_THERE;
 +    }
++    const int32_t is = (ss.camera_menu ? ZVP_REMOTE_IS_MENU : 0) | (ss.playback ? ZVP_REMOTE_IS_PLAYBACK : 0) |
++                       (ss.recording ? ZVP_REMOTE_IS_RECORDING : 0);
++    if (what == ZVP_REMOTE_FOCUS) {
++        out[ZVP_FOCUS_WORDS - 1u] = is;
++        return zvp_bridge_focus_read(out) ? (int)ZVP_FOCUS_WORDS : ZVP_REMOTE_E_NOT_THERE;
++    }
 +    if (!ss.valid || ss.camera_menu || ss.playback) return ZVP_REMOTE_E_BUSY;
++    if (what == ZVP_REMOTE_FOCUS_SET) {
++        if (ss.recording) return ZVP_REMOTE_E_BUSY;
++        if (!zvp_bridge_focus_read(out) || !zvp_bridge_focus_set(a, (int)b) || !zvp_bridge_focus_read(out)) return ZVP_REMOTE_E_NOT_THERE;
++        out[ZVP_FOCUS_WORDS - 1u] = is;
++        return (int)ZVP_FOCUS_WORDS;
++    }
 +    if (what == ZVP_REMOTE_SET) {
 +        if (ss.recording) return ZVP_REMOTE_E_BUSY;
 +        if (!zvp_bridge_pp_value_raw((int)a, &v) || !zvp_bridge_pp_value_set((int)a, (int)b)) return ZVP_REMOTE_E_NOT_THERE;
@@ -785,7 +917,7 @@ index d93ecbb34675b99ea9ca74ac1b3c7b543fc4526f..55e8e7d76ed9df88cbc4f6f5039ffee9
  static int mod_craw_init(zvp_runtime_t *rt, uint32_t c1_code)
  {
      (void)c1_code;
-@@ -1525,6 +1590,8 @@ static int mod_craw_init(zvp_runtime_t *rt, uint32_t c1_code)
+@@ -1525,6 +1603,8 @@ static int mod_craw_init(zvp_runtime_t *rt, uint32_t c1_code)
      zvp_craw_init(&rt->craw, &craw_ops);
      zvp_usb_rec_init(&rt->usb_rec, craw_ops.log_msg);
      zvp_usb_rec_attach_craw(&rt->usb_rec, &rt->craw);
@@ -795,10 +927,10 @@ index d93ecbb34675b99ea9ca74ac1b3c7b543fc4526f..55e8e7d76ed9df88cbc4f6f5039ffee9
      zvp_usb_rec_attach_opengate_cb(&rt->usb_rec, usb_rec_set_og_cb, usb_rec_get_og_cb, rt);
  #endif
 diff --git a/src/zvp_native_bridge.c b/src/zvp_native_bridge.c
-index 5f7d7b4c76510dc93f52c1d18dcb0c67f4191411..f98b217b4b3e5b9576a5d1e2777fa826d3edd282 100644
+index 5f7d7b4c76510dc93f52c1d18dcb0c67f4191411..3663c1c937863bc6889acdbb20234f292c9ce9e6 100644
 --- a/src/zvp_native_bridge.c
 +++ b/src/zvp_native_bridge.c
-@@ -2348,6 +2348,33 @@ bool zvp_bridge_pp_value_read(int func_id, int *out_value)
+@@ -2348,6 +2348,72 @@ bool zvp_bridge_pp_value_read(int func_id, int *out_value)
      return true;
  }
  
@@ -827,6 +959,45 @@ index 5f7d7b4c76510dc93f52c1d18dcb0c67f4191411..f98b217b4b3e5b9576a5d1e2777fa826
 +    }
 +    s_expmode.pp_set(manager, func_id, value);
 +    return true;
++}
++
++/* RawCam: the camera's own focus area: the order, what is set, what counts now */
++static const struct { uint16_t order, set, now; } k_focus_kind[ZVP_FOCUS_KINDS] = {
++    { 0x153u, 0x154u, 0x155u },
++    { 0x316u, 0x317u, 0x318u },
++    { 0x444u, 0x445u, 0x446u },
++    { 0x2CCu, 0x2CDu, 0x2CEu },
++    { 0x42Cu, 0x42Du, 0x42Eu },
++};
++
++bool zvp_bridge_focus_read(int32_t *out)
++{
++    unsigned long keys[2u * ZVP_FOCUS_KINDS];
++    int vals[2u * ZVP_FOCUS_KINDS] = { 0 };
++    bool ok[2u * ZVP_FOCUS_KINDS] = { false };
++    for (uint32_t i = 0u; i < ZVP_FOCUS_KINDS; ++i) {
++        keys[2u * i] = k_focus_kind[i].set;
++        keys[2u * i + 1u] = k_focus_kind[i].now;
++    }
++    int there = zvp_hal_model_query_ints(ZVP_SONY_MODEL_CAMERA_VIEW, ZVP_SONY_INFO_FOCUS_AREA,
++                                         2u * ZVP_FOCUS_KINDS, keys, vals, ok);
++    for (uint32_t i = 0u; i < 2u * ZVP_FOCUS_KINDS; ++i) {
++        out[i] = ok[i] ? vals[i] : ZVP_REMOTE_NOTHING;
++    }
++    return there > 0;
++}
++
++bool zvp_bridge_focus_set(uint32_t kind, int value)
++{
++    if (!zvp_focus_value_ok(kind, (uint32_t)value) || !zvp_hal_focus_area_known()) {
++        return false;
++    }
++    const unsigned long k = k_focus_kind[kind].order;
++    int native_rc = 0;
++    int rc = zvp_hal_model_exec_ints(true, ZVP_SONY_MODEL_CAMERA_VIEW, ZVP_SONY_EXEC_FOCUS_AREA,
++                                     1u, &k, &value, &native_rc);
++    zvp_logf("[focus] kind %u -> %d rc=%d", (unsigned)kind, value, rc);
++    return rc == 0;
 +}
 +
  bool zvp_bridge_picture_profile_apply(int pp)
@@ -1524,7 +1695,7 @@ index 0000000000000000000000000000000000000000..a048528ec3250a1a671d550d10aabe32
 +    return (len % 1024u) != 0u ? len : 0u;
 +}
 diff --git a/src/zvp_usb_rec.c b/src/zvp_usb_rec.c
-index aa23afc0c96af0ffc9d44f95d0aa75c036c21a0b..2c43543ff2ed05fa9e78726867ef82f19854fbeb 100644
+index aa23afc0c96af0ffc9d44f95d0aa75c036c21a0b..05425c8395a31632d10bcf1a571467082c1c828c 100644
 --- a/src/zvp_usb_rec.c
 +++ b/src/zvp_usb_rec.c
 @@ -2,6 +2,9 @@
@@ -1634,7 +1805,36 @@ index aa23afc0c96af0ffc9d44f95d0aa75c036c21a0b..2c43543ff2ed05fa9e78726867ef82f1
                  ctx->job_pending = true;
                  pthread_cond_signal(&sy->job_cv);
                  pthread_mutex_unlock(&sy->mu);
-@@ -840,6 +874,249 @@ static uint32_t usb_rec_grab_audio(zvp_usb_rec_ctx_t *ctx, zvp_usb_rec_sync_t *s
+@@ -785,7 +819,7 @@ static const uint8_t *usb_rec_map_audio(zvp_usb_rec_sync_t *sy, uint32_t pa, uin
+ 
+ static uint32_t usb_rec_grab_audio(zvp_usb_rec_ctx_t *ctx, zvp_usb_rec_sync_t *sy,
+                                    const zvp_craw_shm_t *shm,
+-                                   uint8_t *dst, uint32_t cap)
++                                   uint8_t *dst, uint32_t cap, uint32_t wait) /* wait: so many bytes may stay for the next call. 0 = only the newest cap bytes, the older ones are thrown away */
+ {
+     if (!ctx || !sy || !sy->adf_map_va || !dst || cap < 4u) return 0u;
+     uint32_t adf_off = (0x041FDD34u + 0x3Cu) & 0xFFFu;
+@@ -818,8 +852,12 @@ static uint32_t usb_rec_grab_audio(zvp_usb_rec_ctx_t *ctx, zvp_usb_rec_sync_t *s
+     const uint8_t *ava = sy->audio_map_va + ring_map_off;
+ 
+     uint32_t last = ctx->audio_last_wp;
+-    uint32_t avail = (wp >= last) ? (wp - last) : ((base + sz - last) + (wp - base));
+-    if (avail > cap) {
++    uint32_t avail = (wp >= last) ? (wp - last) : ((base + sz - last) + (wp - base)), next = wp;
++    if (avail > cap && avail <= wait) { /* the oldest first, the rest comes with the next call */
++        cap &= ~3u;
++        next = base + (last - base + cap) % sz;
++        avail = cap;
++    } else if (avail > cap) {
+         /* 仅抓取最近 cap 字节防止积压溢出 */
+         uint32_t skip = avail - cap;
+         uint32_t off = (last - base + skip) % sz;
+@@ -836,10 +874,253 @@ static uint32_t usb_rec_grab_audio(zvp_usb_rec_ctx_t *ctx, zvp_usb_rec_sync_t *s
+         memcpy(dst, ava + (last - base), n1);
+         memcpy(dst + n1, ava, avail - n1);
+     }
+-    ctx->audio_last_wp = wp;
++    ctx->audio_last_wp = next;
      return avail;
  }
  
@@ -1884,19 +2084,19 @@ index aa23afc0c96af0ffc9d44f95d0aa75c036c21a0b..2c43543ff2ed05fa9e78726867ef82f1
  static uint32_t usb_rec_build_flags(const zvp_usb_rec_ctx_t *ctx)
  {
      uint32_t flags = (ctx->dma_va != NULL) ? 1u : 0u;
-@@ -876,6 +1153,11 @@ static uint32_t usb_rec_build_flags(const zvp_usb_rec_ctx_t *ctx)
+@@ -876,6 +1157,11 @@ static uint32_t usb_rec_build_flags(const zvp_usb_rec_ctx_t *ctx)
  #endif
      }
      flags |= ZVP_USB_REC_INFO_FLAG_PACK12;
 +    flags |= ZVP_USB_REC_INFO_FLAG_STATUS;
 +    if (usb_rec_direct_possible(ctx)) flags |= ZVP_USB_REC_INFO_FLAG_DIRECT;
 +    if (ctx->remote_ask_cb) flags |= ZVP_USB_REC_INFO_FLAG_REMOTE;
-+    if (ctx->dma_pa != 0u) flags |= ZVP_USB_REC_INFO_FLAG_STREAM;
++    if (ctx->dma_pa != 0u) flags |= ZVP_USB_REC_INFO_FLAG_STREAM | ZVP_USB_REC_INFO_FLAG_SOUND;
 +    if (zvp_speed60_can()) flags |= ZVP_USB_REC_INFO_FLAG_SPEED;
      return flags;
  }
  
-@@ -909,7 +1191,7 @@ static int hook_ptpt_close(void)
+@@ -909,7 +1195,7 @@ static int hook_ptpt_close(void)
          ctx->pack12_rshift = 0u;
          ctx->local_read_seq = 0u;
          ctx->last_rec_state = 0u;
@@ -1905,7 +2105,7 @@ index aa23afc0c96af0ffc9d44f95d0aa75c036c21a0b..2c43543ff2ed05fa9e78726867ef82f1
              ctx->craw->usb_stream_active = false;
              /* 拔线/关机/切模式断开 PTP 时立即强制停录 W0，防止 DMA 继续跑拖死镜头收回或黑屏 */
              if (ctx->craw->ops.phys_write &&
-@@ -937,14 +1219,49 @@ static int hook_ptpt_close(void)
+@@ -937,14 +1223,49 @@ static int hook_ptpt_close(void)
              pthread_cond_broadcast(&sy->send_cv);
              pthread_cond_broadcast(&sy->mode_cv);
              pthread_mutex_unlock(&sy->mu);
@@ -1955,7 +2155,7 @@ index aa23afc0c96af0ffc9d44f95d0aa75c036c21a0b..2c43543ff2ed05fa9e78726867ef82f1
      if (ctx) {
          if (ctx->sync_state) {
              zvp_usb_rec_sync_t *sy = (zvp_usb_rec_sync_t *)ctx->sync_state;
-@@ -1013,9 +1330,15 @@ static int send_chunk_async_start(zvp_usb_rec_ctx_t *ctx, void *buf, uint32_t le
+@@ -1013,9 +1334,15 @@ static int send_chunk_async_start(zvp_usb_rec_ctx_t *ctx, void *buf, uint32_t le
      }
  
      pthread_mutex_lock(&sy->mu);
@@ -1972,7 +2172,7 @@ index aa23afc0c96af0ffc9d44f95d0aa75c036c21a0b..2c43543ff2ed05fa9e78726867ef82f1
      sy->send_waiting = true;
      pthread_mutex_unlock(&sy->mu);
  
-@@ -1360,6 +1683,431 @@ static int pingpong_push_pack12(usb_rec_pingpong_t *pp, const uint8_t *src_bytes
+@@ -1360,6 +1687,439 @@ static int pingpong_push_pack12(usb_rec_pingpong_t *pp, const uint8_t *src_bytes
      return 0;
  }
  
@@ -2264,13 +2464,15 @@ index aa23afc0c96af0ffc9d44f95d0aa75c036c21a0b..2c43543ff2ed05fa9e78726867ef82f1
 +    uint32_t hi = p1 >> 16, lo = p1 & 0xFFFFu;
 +    if (!sy || !ctx->remote_ask_cb) {
 +        n = ZVP_REMOTE_E_NOT_THERE;
-+    } else if (p0 == ZVP_REMOTE_ABOUT || p0 == ZVP_REMOTE_TOUCH_SEEN) {
++    } else if (p0 == ZVP_REMOTE_ABOUT || p0 == ZVP_REMOTE_TOUCH_SEEN || p0 == ZVP_REMOTE_FOCUS) {
 +        n = remote_ask(ctx, sy, p0, 0u, 0u, out + 1);
 +    } else if (p0 == ZVP_REMOTE_READ) {
 +        if (hi >= 1u && hi <= ZVP_REMOTE_MAX_READ && lo + hi - 1u <= ZVP_REMOTE_LAST_ID) n = remote_ask(ctx, sy, p0, lo, hi, out + 1);
 +    } else if (p0 == ZVP_REMOTE_SET) {
 +        int val = (int16_t)lo;
 +        if (hi >= ZVP_REMOTE_SET_FIRST && hi <= ZVP_REMOTE_SET_LAST && val >= ZVP_REMOTE_SET_MIN && val <= ZVP_REMOTE_SET_MAX) n = remote_ask(ctx, sy, p0, hi, (uint32_t)val, out + 1);
++    } else if (p0 == ZVP_REMOTE_FOCUS_SET) {
++        if (zvp_focus_value_ok(hi, lo)) n = remote_ask(ctx, sy, p0, hi, lo, out + 1);
 +    } else if (p0 == ZVP_REMOTE_TAP && ctx->remote_tap_cb && hi < 640u && lo < 480u) {
 +        /* the screen thread says if a tap is fine now; the tap itself comes from here, like from the camera's own touch thread */
 +        n = remote_ask(ctx, sy, p0, hi, lo, out + 1);
@@ -2280,7 +2482,7 @@ index aa23afc0c96af0ffc9d44f95d0aa75c036c21a0b..2c43543ff2ed05fa9e78726867ef82f1
 +        }
 +    }
 +    out[0] = n < 0 ? n : 0;
-+    if (p0 != ZVP_REMOTE_READ || hi <= 1u) usb_rec_logf(ctx, "[usb_rec] REMOTE %u 0x%08x -> %d", (unsigned)p0, (unsigned)p1, n);
++    if ((p0 != ZVP_REMOTE_READ || hi <= 1u) && p0 != ZVP_REMOTE_FOCUS) usb_rec_logf(ctx, "[usb_rec] REMOTE %u 0x%08x -> %d", (unsigned)p0, (unsigned)p1, n);
 +    return n > 0 ? 1u + (uint32_t)n : 1u;
 +}
 +
@@ -2361,6 +2563,12 @@ index aa23afc0c96af0ffc9d44f95d0aa75c036c21a0b..2c43543ff2ed05fa9e78726867ef82f1
 +    zvp_usb_rec_sync_t *sy = ctx ? (zvp_usb_rec_sync_t *)ctx->sync_state : NULL;
 +    return sy && usb_rec_alive(ctx, sy, g_stream_gen) ? 1 : 0;
 +}
++static uint32_t stream_sound(uint8_t *to, uint32_t most) /* up to 1/3 second may wait, then it goes on with the newest */
++{
++    zvp_usb_rec_ctx_t *ctx = g_active_usb_rec;
++    zvp_usb_rec_sync_t *sy = ctx ? (zvp_usb_rec_sync_t *)ctx->sync_state : NULL;
++    return sy ? usb_rec_grab_audio(ctx, sy, NULL, to, most, 64000u) : 0u;
++}
 +static int usb_rec_stream(zvp_usb_rec_ctx_t *ctx, zvp_usb_rec_sync_t *sy, uint32_t tid, uint32_t p0, uint32_t p1,
 +                          uint32_t gen, const uint8_t *tx, uint32_t out[ZVP_STREAM_WORDS])
 +{
@@ -2379,13 +2587,13 @@ index aa23afc0c96af0ffc9d44f95d0aa75c036c21a0b..2c43543ff2ed05fa9e78726867ef82f1
 +            const uint32_t rx_at = (uint32_t)(rx - base), ms = sy->job_more[0] & 0xFFFFFFu;
 +            g_stream_gen = gen;
 +            const zvp_stream_env_t e = {
-+                .sym = stream_sym, .send_start = stream_send_start, .send_wait = stream_send_wait, .alive = stream_alive,
++                .sym = stream_sym, .send_start = stream_send_start, .send_wait = stream_send_wait, .alive = stream_alive, .sound = stream_sound,
 +                .buf = (uint8_t *)ctx->dma_va, .buf_pa = ctx->dma_pa, .buf_bytes = ctx->dma_size,
 +                .rx_at = rx_at, .tx_at = (uint32_t)((uintptr_t)tx - base), .spare_at = rx_at ? part : ctx->dma_size / 2u, .part = part,
 +                .tid = tid, .opcode = ZVP_USB_REC_OP_STREAM, .usb_tid = sy->usb_tid, .mem_fd = sy->mem_fd, .ring_fd = sy->ring_mem_fd,
 +                .shm = (volatile uint8_t *)shm, .dbg = sy->dbg_map_va };
 +            const zvp_stream_ask_t a = {
-+                .want = p0, .go_on = p1 & 1u, .threads = p1 >> 4 & 15u, .places = p1 >> 8 & 15u, .max_behind = sy->job_more[0] >> 24,
++                .want = p0, .go_on = p1 & 1u, .sound = p1 >> 1 & 1u, .threads = p1 >> 4 & 15u, .places = p1 >> 8 & 15u, .max_behind = sy->job_more[0] >> 24,
 +                .usb_rank = 3u, .send_rank = 3u, .limit_ms = ms && ms < 20000u ? ms : 20000u,
 +                .col0 = (p1 >> 16 & 255u) * 32u, .cols = (p1 >> 24) * 32u, .line0 = sy->job_more[1] >> 16, .lines = sy->job_more[1] & 0xFFFFu };
 +            rc = zvp_usb_stream_pull(&e, &a, &st);
@@ -2404,7 +2612,7 @@ index aa23afc0c96af0ffc9d44f95d0aa75c036c21a0b..2c43543ff2ed05fa9e78726867ef82f1
  static void handle_usb_rec_job(zvp_usb_rec_ctx_t *ctx,
                                 uint16_t opcode, uint32_t tid,
                                 uint32_t p0, uint32_t p1,
-@@ -1384,10 +2132,23 @@ static void handle_usb_rec_job(zvp_usb_rec_ctx_t *ctx,
+@@ -1384,10 +2144,23 @@ static void handle_usb_rec_job(zvp_usb_rec_ctx_t *ctx,
          goto rearm_rx;
      }
  
@@ -2429,7 +2637,7 @@ index aa23afc0c96af0ffc9d44f95d0aa75c036c21a0b..2c43543ff2ed05fa9e78726867ef82f1
              ctx->stream_active = true;
              ctx->pack12_enable = ((p1 & ZVP_USB_REC_START_FLAG_PACK12) != 0u);
              ctx->pack12_rshift = (uint8_t)((p1 >> ZVP_USB_REC_START_SHIFT_OFFSET) &
-@@ -1415,6 +2176,11 @@ static void handle_usb_rec_job(zvp_usb_rec_ctx_t *ctx,
+@@ -1415,6 +2188,11 @@ static void handle_usb_rec_job(zvp_usb_rec_ctx_t *ctx,
                      if (mrc == 0 && p0 == ZVP_CRAW_LIRO_ARM_2K) {
                          zvp_craw_ring_probe_mark(ctx->craw);
                      }
@@ -2441,7 +2649,7 @@ index aa23afc0c96af0ffc9d44f95d0aa75c036c21a0b..2c43543ff2ed05fa9e78726867ef82f1
                  }
              }
          } else if (opcode == ZVP_USB_REC_OP_STOP) {
-@@ -1433,6 +2199,7 @@ static void handle_usb_rec_job(zvp_usb_rec_ctx_t *ctx,
+@@ -1433,6 +2211,7 @@ static void handle_usb_rec_job(zvp_usb_rec_ctx_t *ctx,
                  }
              }
          }
@@ -2449,7 +2657,7 @@ index aa23afc0c96af0ffc9d44f95d0aa75c036c21a0b..2c43543ff2ed05fa9e78726867ef82f1
          ctx->info_calls++;
          uint32_t max_chunk = zvp_usb_rec_calc_chunk_size(tx_cap, 0u, ZVP_USB_REC_MAX_PACKET);
          uint32_t slots = ctx->craw ? ctx->craw->total_slots : ctx->craw_slots;
-@@ -1452,6 +2219,20 @@ static void handle_usb_rec_job(zvp_usb_rec_ctx_t *ctx,
+@@ -1452,6 +2231,20 @@ static void handle_usb_rec_job(zvp_usb_rec_ctx_t *ctx,
                           (unsigned)opcode, (unsigned)tid, (unsigned)ctx->dma_size,
                           (unsigned)slots, (unsigned)stride, (unsigned)flags);
          }
@@ -2470,7 +2678,16 @@ index aa23afc0c96af0ffc9d44f95d0aa75c036c21a0b..2c43543ff2ed05fa9e78726867ef82f1
      } else if (opcode == ZVP_USB_REC_OP_PULL || opcode == ZVP_USB_REC_OP_PULL_BATCH) {
          ctx->pull_calls++;
          bool is_batch = (opcode == ZVP_USB_REC_OP_PULL_BATCH);
-@@ -1716,16 +2497,19 @@ static void handle_usb_rec_job(zvp_usb_rec_ctx_t *ctx,
+@@ -1524,7 +2317,7 @@ static void handle_usb_rec_job(zvp_usb_rec_ctx_t *ctx,
+         if (have_shm && ctx->stream_active) {
+             if (shm.rec_state != 0u) {
+                 uint32_t max_audio = (uint32_t)sizeof(sy->audio_tmp);
+-                audio_bytes = usb_rec_grab_audio(ctx, sy, &shm, sy->audio_tmp, max_audio);
++                audio_bytes = usb_rec_grab_audio(ctx, sy, &shm, sy->audio_tmp, max_audio, 0u);
+             }
+             uint32_t avail = shm.write_seq - rseq;
+             if (avail > 0u && shm.slot_count > 0u && shm.frame_stride != 0u && shm.ring_base_pa != 0u) {
+@@ -1716,16 +2509,19 @@ static void handle_usb_rec_job(zvp_usb_rec_ctx_t *ctx,
      } else if (opcode == ZVP_USB_REC_OP_REC_CTRL) {
          /* 纯 USB 外录控制: p0=0 停录, p0=1 开录, p0=2 仅远程切换规格/编码 (bit0=uncomp, bit1=og, bit2=24p) */
          uint32_t want_rec = p0;
@@ -2487,12 +2704,12 @@ index aa23afc0c96af0ffc9d44f95d0aa75c036c21a0b..2c43543ff2ed05fa9e78726867ef82f1
                  shm.mode == ZVP_CRAW_LIRO_RAW_W0) {
                  if (want_rec == 2u) {
 -                    if (shm.rec_state != 0u) {
-+                    /* never while the camera records to its card: the camera crashed once right after such a switch */
++                    /* never while the camera records to its card: it crashed on 2026-12-29 right after such a switch */
 +                    if (shm.rec_state != 0u || usb_rec_card_runs(ctx, sy_chk)) {
                          rc = -16; /* 录像中禁止切换规格 */
                      } else {
                          uint32_t want_og = (p1 & 2u) ? 1u : 0u;
-@@ -1881,6 +2665,83 @@ static void handle_usb_rec_job(zvp_usb_rec_ctx_t *ctx,
+@@ -1881,6 +2677,83 @@ static void handle_usb_rec_job(zvp_usb_rec_ctx_t *ctx,
              zvp_usb_rec_build_ptp_hdr(tx_buf, 12u, ZVP_USB_REC_PTP_TYPE_RESP, 0x2002u, tid);
              (void)send_chunk_sync(ctx, tx_buf, 12u);
          }
@@ -2576,7 +2793,7 @@ index aa23afc0c96af0ffc9d44f95d0aa75c036c21a0b..2c43543ff2ed05fa9e78726867ef82f1
      } else if (opcode == ZVP_USB_REC_OP_BENCH) {
          ctx->bench_calls++;
          uint32_t mb = (p0 >= 1u && p0 <= ZVP_USB_REC_MAX_BENCH_MB) ? p0 : ZVP_USB_REC_DEFAULT_MB;
-@@ -1963,9 +2824,15 @@ static void *usb_rec_worker_fn(void *arg)
+@@ -1963,9 +2836,15 @@ static void *usb_rec_worker_fn(void *arg)
          uint32_t p1 = ctx->job_p1;
          uint32_t gen = sy->session_gen;
          ctx->job_pending = false;
@@ -2592,7 +2809,7 @@ index aa23afc0c96af0ffc9d44f95d0aa75c036c21a0b..2c43543ff2ed05fa9e78726867ef82f1
      }
      usb_rec_logf(ctx, "[usb_rec] worker thread exiting");
      return NULL;
-@@ -1985,6 +2852,7 @@ static int ensure_worker_started(zvp_usb_rec_ctx_t *ctx)
+@@ -1985,6 +2864,7 @@ static int ensure_worker_started(zvp_usb_rec_ctx_t *ctx)
      pthread_cond_init(&sy->cp_done_cv, NULL);
      sy->mem_fd = -1;
      sy->ring_mem_fd = -1;
@@ -2600,7 +2817,7 @@ index aa23afc0c96af0ffc9d44f95d0aa75c036c21a0b..2c43543ff2ed05fa9e78726867ef82f1
      ctx->sync_state = sy;
      ctx->stop_req = false;
  
-@@ -1992,6 +2860,7 @@ static int ensure_worker_started(zvp_usb_rec_ctx_t *ctx)
+@@ -1992,6 +2872,7 @@ static int ensure_worker_started(zvp_usb_rec_ctx_t *ctx)
          (zvp_usb_fn_pthread_create_t)resolve_pthread_sym("pthread_create");
      pthread_t tid = 0;
      if (!fn_create || fn_create(&tid, NULL, usb_rec_worker_fn, ctx) != 0) {
@@ -2608,7 +2825,7 @@ index aa23afc0c96af0ffc9d44f95d0aa75c036c21a0b..2c43543ff2ed05fa9e78726867ef82f1
          pthread_cond_destroy(&sy->cp_done_cv);
          pthread_cond_destroy(&sy->cp_go_cv);
          pthread_mutex_destroy(&sy->cp_mu);
-@@ -2078,6 +2947,27 @@ void zvp_usb_rec_attach_opengate_cb(zvp_usb_rec_ctx_t *ctx,
+@@ -2078,6 +2959,27 @@ void zvp_usb_rec_attach_opengate_cb(zvp_usb_rec_ctx_t *ctx,
      ctx->og_user = user;
  }
  
@@ -2636,7 +2853,7 @@ index aa23afc0c96af0ffc9d44f95d0aa75c036c21a0b..2c43543ff2ed05fa9e78726867ef82f1
  int zvp_usb_rec_poll(zvp_usb_rec_ctx_t *ctx, uint64_t now_ms,
                       uint32_t craw_slots, uint32_t craw_stride)
  {
-@@ -2096,8 +2986,9 @@ int zvp_usb_rec_poll(zvp_usb_rec_ctx_t *ctx, uint64_t now_ms,
+@@ -2096,8 +2998,9 @@ int zvp_usb_rec_poll(zvp_usb_rec_ctx_t *ctx, uint64_t now_ms,
  
          pthread_mutex_lock(&sy->mu);
          sy->poll_now_ms = now_ms;
@@ -2648,7 +2865,7 @@ index aa23afc0c96af0ffc9d44f95d0aa75c036c21a0b..2c43543ff2ed05fa9e78726867ef82f1
              ctx->send_status = -110;
              ctx->send_done = true;
              sy->send_waiting = false;
-@@ -2116,6 +3007,25 @@ int zvp_usb_rec_poll(zvp_usb_rec_ctx_t *ctx, uint64_t now_ms,
+@@ -2116,6 +3019,25 @@ int zvp_usb_rec_poll(zvp_usb_rec_ctx_t *ctx, uint64_t now_ms,
          }
          pthread_mutex_unlock(&sy->mu);
  
@@ -2674,7 +2891,7 @@ index aa23afc0c96af0ffc9d44f95d0aa75c036c21a0b..2c43543ff2ed05fa9e78726867ef82f1
          if (do_mode_switch) {
              int mrc = -1;
              if (ctx->craw) {
-@@ -2148,6 +3058,7 @@ int zvp_usb_rec_poll(zvp_usb_rec_ctx_t *ctx, uint64_t now_ms,
+@@ -2148,6 +3070,7 @@ int zvp_usb_rec_poll(zvp_usb_rec_ctx_t *ctx, uint64_t now_ms,
          return 0;
      }
      ctx->last_poll_ms = now_ms;
@@ -2682,7 +2899,7 @@ index aa23afc0c96af0ffc9d44f95d0aa75c036c21a0b..2c43543ff2ed05fa9e78726867ef82f1
  
      libptp_got_scan_t scan;
      memset(&scan, 0, sizeof(scan));
-@@ -2178,6 +3089,19 @@ int zvp_usb_rec_poll(zvp_usb_rec_ctx_t *ctx, uint64_t now_ms,
+@@ -2178,6 +3101,19 @@ int zvp_usb_rec_poll(zvp_usb_rec_ctx_t *ctx, uint64_t now_ms,
                  ctx->rx_buf = NULL;
                  ctx->rx_max_len = 0u;
              }
@@ -2702,7 +2919,7 @@ index aa23afc0c96af0ffc9d44f95d0aa75c036c21a0b..2c43543ff2ed05fa9e78726867ef82f1
              ctx->hooks_installed = false;
              ctx->libptp_base = 0u;
              usb_rec_logf(ctx, "[usb_rec] libptp.so unloaded");
-@@ -2267,6 +3191,7 @@ void zvp_usb_rec_shutdown(zvp_usb_rec_ctx_t *ctx)
+@@ -2267,6 +3203,7 @@ void zvp_usb_rec_shutdown(zvp_usb_rec_ctx_t *ctx)
              (void)fn_join((pthread_t)(uintptr_t)ctx->worker_tid, NULL);
          }
          ctx->worker_tid = 0u;
@@ -2710,7 +2927,7 @@ index aa23afc0c96af0ffc9d44f95d0aa75c036c21a0b..2c43543ff2ed05fa9e78726867ef82f1
          if (sy->cp_started_cnt > 0u) {
              pthread_mutex_lock(&sy->cp_mu);
              sy->cp_stop = true;
-@@ -2280,6 +3205,7 @@ void zvp_usb_rec_shutdown(zvp_usb_rec_ctx_t *ctx)
+@@ -2280,6 +3217,7 @@ void zvp_usb_rec_shutdown(zvp_usb_rec_ctx_t *ctx)
              }
              sy->cp_started_cnt = 0u;
          }
@@ -2720,10 +2937,10 @@ index aa23afc0c96af0ffc9d44f95d0aa75c036c21a0b..2c43543ff2ed05fa9e78726867ef82f1
          }
 diff --git a/src/zvp_usb_stream.c b/src/zvp_usb_stream.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..c6c7ccfe97dd63a2f6e00454fe22585d3b0e20da
+index 0000000000000000000000000000000000000000..e8405bccc4d7582f14b6ad510f4dda05605a467c
 --- /dev/null
 +++ b/src/zvp_usb_stream.c
-@@ -0,0 +1,244 @@
+@@ -0,0 +1,247 @@
 +/* RawCam: 60 pictures per second, see zvp_usb_stream.h. All system functions come through env->sym, so the same file also works as a piece of test code. */
 +#include <stddef.h>
 +#include <stdint.h>
@@ -2940,14 +3157,17 @@ index 0000000000000000000000000000000000000000..c6c7ccfe97dd63a2f6e00454fe22585d
 +    }
 +    if (!same) { int rc = start(e, a, st); if (rc != ZVP_STREAM_OK) return rc; }
 +    p_lock(&G.mu); uint32_t skipped0 = G.skipped, looks0 = G.late_looks, copy0 = G.copy_us; G.backlog = 0; p_unlock(&G.mu);
++    static uint32_t tails; const uint32_t room = ((64u + G.bytes + PAGE - 1u) & ~(PAGE - 1u)) - 64u - G.bytes, tail = a->sound && e->sound && room >= ZVP_STREAM_TAIL && ((64u + G.bytes + ZVP_STREAM_TAIL) & 511u) ? ZVP_STREAM_TAIL : 0u; /* a length that fills the last USB packet completely would have no end for the Mac */
 +    uint32_t begin = us(), last = begin, now, sent = 0, line; int send = 0; st->setup_us = begin - t0; st->places = G.places; st->kept = (uint32_t)same;
 +    while (sent < a->want && send == 0 && e->alive()) {
 +        now = us(); if ((a->limit_ms && now - begin > a->limit_ms * 1000u) || now - last > 1500000u) break;
 +        p_lock(&G.mu); place_t *p = &G.p[G.out % G.places]; int full = G.in != G.out && p->st == FULL; if (!full && !G.stop) { nap(100); full = G.in != G.out && p->st == FULL; }
 +        int stop = G.stop; p_unlock(&G.mu); if (stop) break;
 +        if (!full) continue;
-+        uint32_t *h = (uint32_t *)(void *)(G.win + p->at), len = 64u + G.bytes; const uint8_t *end = p->src + (G.lines - 1u) * W; line = sum(end, G.cols);
-+        h[0] = len; h[1] = 2u | e->opcode << 16; h[2] = e->tid; h[3] = ZVP_USB_REC_FRAME_MAGIC; h[4] = G.shm->rec_state; h[5] = 3; h[6] = G.cols; h[7] = G.lines; h[8] = 2; h[9] = p->seq; h[10] = G.skipped; h[11] = G.shm->write_seq; h[12] = G.slots; h[13] = G.bytes; h[14] = line; h[15] = 3u | 0x100u | (st->fresh && !sent ? 0x200u : 0u); barrier();
++        uint32_t *h = (uint32_t *)(void *)(G.win + p->at), len = 64u + G.bytes + tail; const uint8_t *end = p->src + (G.lines - 1u) * W; line = sum(end, G.cols);
++        h[0] = len; h[1] = 2u | e->opcode << 16; h[2] = e->tid; h[3] = ZVP_USB_REC_FRAME_MAGIC; h[4] = G.shm->rec_state; h[5] = 3; h[6] = G.cols; h[7] = G.lines; h[8] = 2; h[9] = p->seq; h[10] = G.skipped; h[11] = G.shm->write_seq; h[12] = G.slots; h[13] = G.bytes; h[14] = line; h[15] = 3u | 0x100u | (st->fresh && !sent ? 0x200u : 0u) | (tail ? ZVP_STREAM_HAS_TAIL : 0u);
++        if (tail) { uint32_t *w = (uint32_t *)(void *)(G.win + p->at + 64u + G.bytes); w[0] = ZVP_STREAM_TAIL_MAGIC; w[1] = e->sound((uint8_t *)(w + 4), ZVP_STREAM_TAIL - ZVP_STREAM_TAIL_HEAD); w[2] = tails++; w[3] = 0; }
++        barrier();
 +        now = us(); if (!sent) st->first_us = now - begin;
 +        send = e->send_start(e->buf + p->at, len);
 +        /* "sent" is called before the camera's side has tidied up, so the next picture can come a moment too early and is refused. Nothing of it has gone out: ask again. */
@@ -3367,10 +3587,10 @@ index 0000000000000000000000000000000000000000..f87aea26dea23335f2f481270c0d2230
 +}
 diff --git a/tests/test_zvp_usb_direct_wiring.c b/tests/test_zvp_usb_direct_wiring.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..042e32042ee6e0894f1b0e212eeba46e7cd3a8e3
+index 0000000000000000000000000000000000000000..9a2e8b4e98cd012b747251b14ff05ac8ac521c68
 --- /dev/null
 +++ b/tests/test_zvp_usb_direct_wiring.c
-@@ -0,0 +1,605 @@
+@@ -0,0 +1,617 @@
 +/* RawCam DIRECT: the real zvp_usb_rec.c (worker thread, close hook, poll) and the real zvp_craw.c against a
 + * pretend camera with real threads. The cable is pulled at bad moments on purpose. Linux only. */
 +#define _GNU_SOURCE
@@ -3603,7 +3823,7 @@ index 0000000000000000000000000000000000000000..042e32042ee6e0894f1b0e212eeba46e
 +
 +/* ---- USB: what Sony's library and the driver do ---------------------------------------------- */
 +static volatile int g_dead; /* the cable is out, Sony's close comes later. 1: a send is taken but nobody ever answers, 2: a send fails */
-+typedef struct { uint32_t len; uint8_t head[64]; uint32_t first, last, crop_bad, age; } xfer_t;
++typedef struct { uint32_t len; uint8_t head[64]; uint32_t first, last, crop_bad, age; uint8_t tail[ZVP_STREAM_TAIL]; } xfer_t;
 +static xfer_t g_q[256]; static unsigned g_qw, g_qr; static pthread_cond_t g_qcv = PTHREAD_COND_INITIALIZER;
 +static struct { uint8_t *buf; uint32_t len; zvp_ptpt_send_cb_t cb; bool go; } g_tx; static pthread_cond_t g_txcv = PTHREAD_COND_INITIALIZER;
 +
@@ -3613,10 +3833,10 @@ index 0000000000000000000000000000000000000000..042e32042ee6e0894f1b0e212eeba46e
 +    while (g_run) {
 +        if (!g_tx.go) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_nsec += 20000000; if (ts.tv_nsec >= 1000000000) { ts.tv_nsec -= 1000000000; ts.tv_sec++; } pthread_cond_timedwait(&g_txcv, &g_mu, &ts); continue; }
 +        uint32_t pa = g_b[g_drv].pa + (uint32_t)(g_tx.buf - USB_VA), len = g_tx.len; zvp_ptpt_send_cb_t cb = g_tx.cb; g_tx.go = false;
-+        xfer_t t; memset(&t, 0, sizeof(t)); t.len = len; memcpy(t.head, g_ram + pa, len < 64u ? len : 64u);
++        xfer_t t; memset(&t, 0, sizeof(t)); t.len = len; memcpy(t.head, g_ram + pa, len < 64u ? len : 64u); if (len > 4096u && rd_le32(t.head + 60) & ZVP_STREAM_HAS_TAIL) memcpy(t.tail, g_ram + pa + len - ZVP_STREAM_TAIL, ZVP_STREAM_TAIL);
 +        if (len > 4096u) memcpy(&t.first, g_ram + pa + 64u, 4);
 +        pthread_mutex_unlock(&g_mu); usleep(len > 4096u ? g_send_us : 50); pthread_mutex_lock(&g_mu);
-+        if (len > 4096u) { uint32_t lines = (len - 64u) / 2016u; memcpy(&t.last, g_ram + pa + 64u + ((lines - 1u) / 27u) * 27u * 2016u, 4); }
++        if (len > 4096u) { uint32_t lines = (len - 64u - (rd_le32(t.head + 60) & ZVP_STREAM_HAS_TAIL ? ZVP_STREAM_TAIL : 0u)) / 2016u; memcpy(&t.last, g_ram + pa + 64u + ((lines - 1u) / 27u) * 27u * 2016u, 4); }
 +        if (len > 4096u && g_crop[1]) { const uint32_t *q = (const uint32_t *)(const void *)(g_ram + pa + 64u); uint32_t n = 0, id = q[0] ^ crop_pat(g_crop[0], g_crop[2] / 4u); for (uint32_t l = 0; l < g_crop[1]; l++) for (uint32_t c = 0; c < g_crop[3] / 4u; c++) if (*q++ != (crop_pat(g_crop[0] + l, g_crop[2] / 4u + c) ^ id)) n++; t.crop_bad = n; t.first = id; }
 +        t.age = g_made - t.first; /* how many newer pictures there are already */
 +        if (g_dead) { while (g_run && g_open) { pthread_mutex_unlock(&g_mu); usleep(500); pthread_mutex_lock(&g_mu); } g_sending = false; continue; }
@@ -3854,12 +4074,17 @@ index 0000000000000000000000000000000000000000..042e32042ee6e0894f1b0e212eeba46e
 +/* REMOTE: questions to the screen thread, taps from the worker thread */
 +static volatile bool g_card = false; /* the camera records to its card */
 +static pthread_t g_ask_thread, g_tap_thread; static int g_pp[3] = {5, -7, 11}, g_taps, g_ask_slow_ms; static uint32_t g_tap_log[4][3];
++static int32_t g_focus[ZVP_FOCUS_KINDS] = { 2, 5, 2, ZVP_REMOTE_NOTHING, ZVP_REMOTE_NOTHING }; static int g_focus_sets;
 +static int ask_cb(void *user, uint32_t what, uint32_t a, uint32_t b, int32_t *out)
 +{
 +    CHECK(user == &g_pp); g_ask_thread = pthread_self(); if (g_ask_slow_ms) usleep((useconds_t)g_ask_slow_ms * 1000u);
 +    if (what == ZVP_REMOTE_ABOUT) { out[0] = 3; out[1] = g_card ? ZVP_REMOTE_IS_RECORDING : 0; out[2] = 8; out[3] = g_taps; return 4; }
 +    if (what == ZVP_REMOTE_READ) { for (uint32_t i = 0; i < b; ++i) out[i] = a + i >= 356u && a + i < 359u ? g_pp[a + i - 356u] : ZVP_REMOTE_NOTHING; return (int)b; }
 +    if (what == ZVP_REMOTE_SET) { if (a < 356u || a > 358u) return ZVP_REMOTE_E_NOT_THERE; g_pp[a - 356u] = (int)b; out[0] = (int32_t)b; return 1; }
++    if (what == ZVP_REMOTE_FOCUS || what == ZVP_REMOTE_FOCUS_SET) {
++        if (what == ZVP_REMOTE_FOCUS_SET) { if (g_card) return ZVP_REMOTE_E_BUSY; g_focus[a] = (int32_t)b; g_focus_sets++; }
++        for (uint32_t i = 0; i < ZVP_FOCUS_KINDS; ++i) out[2u * i] = out[2u * i + 1u] = g_focus[i];
++        out[ZVP_FOCUS_WORDS - 1u] = 0; return (int)ZVP_FOCUS_WORDS; }
 +    if (what == ZVP_REMOTE_TAP) return a == 13u ? ZVP_REMOTE_E_BUSY : 0;
 +    return ZVP_REMOTE_E_ASK;
 +}
@@ -3888,6 +4113,13 @@ index 0000000000000000000000000000000000000000..042e32042ee6e0894f1b0e212eeba46e
 +    CHECK(remote(ZVP_REMOTE_TAP, 639u << 16 | 479u, w, &n) == 0 && n == 1); CHECK(g_taps == 2 && g_tap_log[0][0] == 639u && g_tap_log[0][1] == 479u && g_tap_log[0][2] == 1u && g_tap_log[1][0] == 639u && g_tap_log[1][2] == 0u); CHECK(!pthread_equal(g_tap_thread, g_thr[2]));
 +    CHECK(remote(ZVP_REMOTE_TAP, 640u << 16, w, &n) == ZVP_REMOTE_E_ASK); CHECK(remote(ZVP_REMOTE_TAP, 480u, w, &n) == ZVP_REMOTE_E_ASK); CHECK(remote(ZVP_REMOTE_TAP, 13u << 16, w, &n) == ZVP_REMOTE_E_BUSY); CHECK(g_taps == 2);
 +    CHECK(remote(99u, 0, w, &n) == ZVP_REMOTE_E_ASK);
++    /* the focus area: read, set, and nothing outside the camera's own numbers gets through */
++    CHECK(remote(ZVP_REMOTE_FOCUS, 0, w, &n) == 0 && n == 1 + (int)ZVP_FOCUS_WORDS && w[2] == 5 && w[3] == 5 && w[6] == ZVP_REMOTE_NOTHING);
++    CHECK(remote(ZVP_REMOTE_FOCUS_SET, ZVP_FOCUS_ZONE << 16 | 9u, w, &n) == 0 && w[2] == 9 && g_focus_sets == 1);
++    CHECK(remote(ZVP_REMOTE_FOCUS_SET, ZVP_FOCUS_SPOT << 16 | 0u, w, &n) == 0 && w[4] == 0 && g_focus_sets == 2);
++    static const uint32_t bad[] = { 0u << 16 | 0u, 0u << 16 | 13u, 1u << 16 | 0u, 1u << 16 | 10u, 1u << 16 | 0xFFFFu, 2u << 16 | 3u, 3u << 16 | 0u, 3u << 16 | 4u, 4u << 16 | 15u, 5u << 16 | 1u, 0xFFFFu << 16 | 1u };
++    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) CHECK(remote(ZVP_REMOTE_FOCUS_SET, bad[i], w, &n) == ZVP_REMOTE_E_ASK && n == 1);
++    CHECK(g_focus_sets == 2); g_card = true; CHECK(remote(ZVP_REMOTE_FOCUS_SET, ZVP_FOCUS_ZONE << 16 | 1u, w, &n) == ZVP_REMOTE_E_BUSY && g_focus_sets == 2); g_card = false;
 +    /* no other RAW size while the card records */
 +    CHECK(cmd(ZVP_USB_REC_OP_START, 3u, 0u, NULL, 0, NULL) == 0x2001); CHECK(cmd(ZVP_USB_REC_OP_REC_CTRL, 2u, 0u, NULL, 0, NULL) == 0x2001);
 +    g_card = true; uint32_t was = U.craw->frame_bytes; CHECK(cmd(ZVP_USB_REC_OP_REC_CTRL, 2u, 1u, NULL, 0, NULL) == 0x2002); CHECK(cmd(ZVP_USB_REC_OP_REC_CTRL, 2u, 0u, NULL, 0, NULL) == 0x2002); CHECK(U.craw->frame_bytes == was);
@@ -3978,10 +4210,10 @@ index 0000000000000000000000000000000000000000..042e32042ee6e0894f1b0e212eeba46e
 +}
 diff --git a/tests/test_zvp_usb_stream.c b/tests/test_zvp_usb_stream.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..d15297f190d680ea84c3e4f48a5c4764f195b245
+index 0000000000000000000000000000000000000000..af855c7356381be6b5bb2a4232bfa82834d91a52
 --- /dev/null
 +++ b/tests/test_zvp_usb_stream.c
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,94 @@
 +/* RawCam STREAM: 60 pictures per second, with the pretend camera of the DIRECT test. */
 +#define main direct_main
 +#include "test_zvp_usb_direct_wiring.c"
@@ -3991,6 +4223,7 @@ index 0000000000000000000000000000000000000000..d15297f190d680ea84c3e4f48a5c4764
 +/* the stream: every picture whole, in a row, right length; then the text */
 +static uint32_t last; static bool g_quiet, g_moved, g_new; static uint32_t g_twice, g_holes, g_oldest;
 +static uint32_t g_words[ZVP_STREAM_WORDS];
++static void hear(const xfer_t *f);
 +static void stream(uint32_t want, uint32_t flags, uint32_t part, bool pull_cable)
 +{
 +    if (flags >> 24) { g_crop[0] = part >> 16; g_crop[2] = (flags >> 16 & 255u) * 32u; g_crop[3] = (flags >> 24) * 32u; __sync_synchronize(); g_crop[1] = part & 0xFFFFu; } else g_crop[1] = 0;
@@ -3998,7 +4231,7 @@ index 0000000000000000000000000000000000000000..d15297f190d680ea84c3e4f48a5c4764
 +    pthread_t t; if (pull_cable) pthread_create(&t, NULL, puller, NULL);
 +    pthread_mutex_lock(&g_mu); if (!wait_q(is_armed, 5000)) { pthread_mutex_unlock(&g_mu); BUG("not armed"); return; }
 +    uint8_t *b = g_rx_buf;  wr_le16(b + 4, 1u); wr_le16(b + 6, ZVP_USB_REC_OP_STREAM); wr_le32(b + 8, ++g_tid);
-+    const uint32_t p[4] = {want, (flags & 0xFFFF0FF0u) | (flags >> 3 & 1u), 20000u, part}; wr_le32(b, 28u);
++    const uint32_t p[4] = {want, (flags & 0xFFFF0FF0u) | (flags >> 3 & 1u) | (flags & 2u), 20000u, part}; wr_le32(b, 28u);
 +    for (int i = 0; i < 4; i++) wr_le32(b + 12 + 4 * i, p[i]);
 +    zvp_ptpt_recv_cb_t cb = g_rx_cb; g_armed = false; pthread_mutex_unlock(&g_mu); uint64_t a = us_now(); cb(b, 28, 0);
 +    uint32_t age = 0, got = 0, torn = 0, gap = 0, lines = part & 0xFFFFu ? part & 0xFFFFu : 1134u - (part >> 16), cols = flags >> 24 ? (flags >> 24) * 32u : 2016u; bool crop = cols < 2016u; uint64_t t0 = 0, t1 = 0; char text[60] = ""; bool on = (flags & 8u) != 0u; g_new = false;
@@ -4009,8 +4242,9 @@ index 0000000000000000000000000000000000000000..d15297f190d680ea84c3e4f48a5c4764
 +        if (rd_le32(f.head) != f.len || rd_le32(f.head + 8) != g_tid) BUG("wrong header");
 +        if (f.len < 2000u) { CHECK(f.len == 12u + sizeof g_words && rd_le32(h) == ZVP_STREAM_MAGIC); memcpy(g_words, h, 52); sprintf(text, "result %d, sent %u, left out %u, new %u, kept %u, places %u", (int)g_words[1], g_words[2], g_words[3], g_words[4], g_words[5], g_words[7]); CHECK(g_words[2] == got && g_words[9] == 0u && g_words[10] == 0u); continue; }
 +        if (f.len < 2000u) { memcpy(text, h, 51); continue; }
-+        if (rd_le32(h) != ZVP_USB_REC_FRAME_MAGIC || f.len != 64u + lines * cols || rd_le32(h + 40) != lines * cols || rd_le32(h + 12) != cols || rd_le32(h + 16) != lines) BUG("wrong picture");
++        if (rd_le32(h) != ZVP_USB_REC_FRAME_MAGIC || f.len != 64u + lines * cols + (rd_le32(f.head + 60) & ZVP_STREAM_HAS_TAIL ? ZVP_STREAM_TAIL : 0u) || !!(rd_le32(f.head + 60) & ZVP_STREAM_HAS_TAIL) != !!(flags & 2u) || rd_le32(h + 40) != lines * cols || rd_le32(h + 12) != cols || rd_le32(h + 16) != lines) BUG("wrong picture");
 +        if (rd_le32(h + 48) & 0x200u) g_new = true;
++        hear(&f);
 +        if (crop) { if (f.crop_bad) torn++; if ((got || on) && f.first != last + 1u) { gap++; if (f.first > last) g_holes += f.first - last - 1u; else g_twice++; } last = f.first; }
 +        if (part == 0u) { if (f.first != f.last) torn++; if (got && f.first != last + 1u) gap++; last = f.first; }
 +        if ((crop || part == 0u) && f.age > age) age = f.age;
@@ -4022,6 +4256,24 @@ index 0000000000000000000000000000000000000000..d15297f190d680ea84c3e4f48a5c4764
 +    CHECK(got == want); CHECK(g_words[1] == 0u); CHECK(torn == 0); CHECK(gap == 0); CHECK(age <= 6);
 +}
 +
++/* the pretend microphone: 48000 x 4 bytes per second in pieces of 6144 bytes, every 4 bytes hold their own number */
++#define MIC_PA 0x20000000u
++#define MIC_BYTES 192000u
++static volatile bool g_mic; static uint32_t g_mic_n;
++static void *mic(void *x)
++{
++    (void)x; volatile uint32_t *adf = (volatile uint32_t *)(void *)(g_ram + 0x041FDD70u); uint32_t *ring = (uint32_t *)(void *)(g_ram + MIC_PA); adf[0] = MIC_PA; adf[1] = MIC_BYTES; adf[2] = MIC_PA; uint64_t t0 = us_now();
++    for (uint32_t k = 0; g_mic; k++) { for (int i = 0; i < 1536; i++) { ring[g_mic_n % (MIC_BYTES / 4u)] = g_mic_n; g_mic_n++; } __sync_synchronize(); adf[2] = MIC_PA + g_mic_n * 4u % MIC_BYTES; while (us_now() - t0 < (k + 1u) * 32000ull) usleep(500); }
++    return NULL;
++}
++static bool g_snd_on; static uint32_t g_snd_next, g_snd_all, g_snd_holes, g_snd_tail, g_snd_tails;
++static void hear(const xfer_t *f)
++{
++    if (!(rd_le32(f->head + 60) & ZVP_STREAM_HAS_TAIL)) return;
++    const uint32_t *w = (const uint32_t *)(const void *)f->tail, n = w[1] / 4u; if (w[0] != ZVP_STREAM_TAIL_MAGIC || w[1] > ZVP_STREAM_TAIL - ZVP_STREAM_TAIL_HEAD || w[1] & 3u) { BUG("wrong tail"); return; }
++    if (g_snd_tails++ && w[2] != g_snd_tail + 1u) BUG("a tail is missing"); g_snd_tail = w[2];
++    for (uint32_t i = 0; i < n; i++) { if (g_snd_on && w[4u + i] != g_snd_next) g_snd_holes++; g_snd_next = w[4u + i] + 1u; g_snd_on = true; } g_snd_all += n;
++}
 +static void session(uint32_t per, uint32_t limit, bool talk) /* limit: the queue has to get empty again, so the oldest picture tells whether it does */
 +{
 +    const uint32_t f = 0x34u | 6u << 16 | 50u << 24 | (talk ? 0x6000u : 0u), part = 116u << 16 | 900u; uint32_t n = 0; g_oldest = 0; g_quiet = true; stream(15, f, part, false); CHECK(g_new); uint64_t a = us_now(); uint32_t first = last;
@@ -4036,9 +4288,17 @@ index 0000000000000000000000000000000000000000..d15297f190d680ea84c3e4f48a5c4764
 +{
 +    setbuf(stdout, NULL);
 +    world_begin(); session_open_();
-+    if (argc > 1 && !strncmp(argv[1], "plugin", 6)) { /*  */
++    if (argc > 1 && !strncmp(argv[1], "plugin", 6)) {
 +        const uint32_t crop = 0x30u | 7u << 16 | 48u << 24, part = 135u << 16 | 864u, big = 3u << 16 | 56u << 24, bpart = 62u << 16 | 1008u; (void)crop; (void)part;
 +        CHECK(cmd(ZVP_USB_REC_OP_START, 3u, 0u, NULL, 0, NULL) == 0x2001); CHECK(cmd(ZVP_USB_REC_OP_REC_CTRL, 2u, 0u, NULL, 0, NULL) == 0x2001); CHECK(cmd(ZVP_USB_REC_OP_REC_CTRL, 1u, 0u, NULL, 0, NULL) == 0x2001); usleep(100000); g_late_last = 1;
++        if (!strcmp(argv[1], "plugin_sound")) { /* sound behind every picture: nothing missing, nothing twice, also with other commands in between, and the picture stays as it is */
++            CHECK(usb_rec_build_flags(g_active_usb_rec) & ZVP_USB_REC_INFO_FLAG_SOUND); pthread_t m; g_mic = true; pthread_create(&m, NULL, mic, NULL); usleep(100000);
++            stream(120, 0x32u, 0, false); uint64_t a = us_now(); uint32_t n0 = g_snd_next; for (int i = 0; i < 6; i++) { if (i == 3) CHECK(cmd(ZVP_USB_REC_OP_STATUS, 0u, 0u, NULL, 0, NULL) == 0x2001); stream(60, 0x3Au, 0, false); CHECK(!g_new); }
++            printf("  whole picture: %.0f samples per second, %u holes, %u tails, %d samples behind\n", (g_snd_next - n0) * 1e6 / (double)(us_now() - a), g_snd_holes, g_snd_tails, (int)(g_mic_n - g_snd_next)); CHECK(g_snd_holes == 0 && g_snd_all > 200000u && g_mic_n - g_snd_next < 6000u);
++            stream(60, 0x38u, 0, false); CHECK(!g_new); uint32_t before = g_snd_all; g_snd_on = false; stream(60, 0x3Au, 0, false); CHECK(!g_new && g_snd_all > before + 40000u); /* off and on again */
++            stream(60, big | 2u, bpart, false); stream(120, big | 0xAu, bpart, false); CHECK(!g_new); printf("  the middle: %u holes\n", g_snd_holes); CHECK(g_snd_holes <= 1u); /* one while the size changed: a second without a call */
++            g_mic = false; pthread_join(m, NULL); printf(g_fail ? "FAILED %d\n" : "all fine\n", g_fail); fflush(stdout); _exit(g_fail ? 1 : 0);
++        }
 +        if (argv[1][6]) { g_send_us = 6000; session(15, 12, true); session(30, 12, false); printf(g_fail ? "FAILED %d\n" : "all fine\n", g_fail); fflush(stdout); _exit(g_fail ? 1 : 0); }
 +        stream(120, big, bpart, false); stream(120, big | 8u, bpart, false); CHECK(!g_new); stream(60, 0, 0, false); /* another size: it starts anew by itself */
 +        CHECK(cmd(ZVP_USB_REC_OP_PULL_BATCH, 2u, 50u, NULL, 0, NULL) == 0x2001); stream(60, big, bpart, false);
@@ -4046,7 +4306,7 @@ index 0000000000000000000000000000000000000000..d15297f190d680ea84c3e4f48a5c4764
 +        for (int i = 0; i < 4; i++) { CHECK(cmd(ZVP_USB_REC_OP_REC_CTRL, 1u, 0u, NULL, 0, NULL) == 0x2001); stream(600, big, bpart, true); usleep(200000); session_open_(); CHECK(cmd(ZVP_USB_REC_OP_START, 3u, 0u, NULL, 0, NULL) == 0x2001); }
 +        printf(g_fail ? "FAILED %d\n" : "all fine\n", g_fail); fflush(stdout); _exit(g_fail ? 1 : 0);
 +    }
-+    printf("which part? plugin or plugin_session\n"); return 2;
++    printf("which part? plugin, plugin_session or plugin_sound\n"); return 2;
 +}
 diff --git a/tests/zvp_direct_slots.inc b/tests/zvp_direct_slots.inc
 new file mode 100644

@@ -45,7 +45,7 @@ static bool is60(int kind) { return kind == FAST || kind == FASTW; }
 static int rowsOf(int kind) { return kind == WIDE ? TALL : kind == FAST ? FH : H; }
 static int colsOf(int kind) { return kind == FAST ? FW : W; }
 static double now() { return CFAbsoluteTimeGetCurrent(); }
-static void say(const char *f, ...) { va_list a; va_start(a, f); vprintf(f, a); va_end(a); printf("\n"); fflush(stdout); }
+static void say(const char *f, ...) { static const bool plain = getenv("RAWCAM_TEST") != nullptr; if (!plain) { char c[16]; const time_t t = time(nullptr); struct tm m; localtime_r(&t, &m); strftime(c, sizeof c, "%H:%M:%S ", &m); fputs(c, stdout); } va_list a; va_start(a, f); vprintf(f, a); va_end(a); printf("\n"); fflush(stdout); }
 
 struct Params {   // same layout as in shaders.metal
     float wb[4], m0[4], m1[4], m2[4], n0[4], n1[4], n2[4];
@@ -57,9 +57,11 @@ struct Params {   // same layout as in shaders.metal
 static_assert(sizeof(Params) == 320, "must match the shader");
 
 // ---------------------------------------------------------------- camera settings, shared by the window and the USB thread
-enum { ISO, SHUTTER, FSTOP, FOCUS, PP, BATTERY, FOCUSPOS, NPROP };
-static const uint16_t PROP[NPROP] = {0xD21E, 0xD20D, 0x5007, 0x500A, 0xD23F, 0xD218, 0xD24C};      // where to read it
-static const uint16_t DIRECT[NPROP] = {0xD226, 0xD229, 0, 0x500A, 0, 0, 0};                               // where to write it, 0 = only step by step
+enum { ISO, SHUTTER, FSTOP, FOCUS, PP, BATTERY, FOCUSPOS, AREA, ZOOM, HOLDS, NPROP };      // HOLDS = 1 while the camera tracks something
+static const uint16_t PROP[NPROP] = {0xD21E, 0xD20D, 0x5007, 0x500A, 0xD23F, 0xD218, 0xD24C, 0xD22C, 0xD25C, 0xD285};      // where to read it
+// Sony has two kinds of connection. The newer one (300) also knows the focus area and takes the f-stop at once; the older one (200) is the way back when a camera refuses it
+static std::atomic<bool> newer{false}; static const uint16_t WRITE[2][NPROP] = {{0xD226, 0xD229, 0, 0x500A}, {0xD21E, 0xD20D, 0x5007, 0x500A, 0, 0, 0, 0xD22C, 0xD25C}};      // where to write it, 0 = only step by step
+static const uint8_t BYTES[NPROP] = {4, 4, 2, 2, 1, 1, 2, 2, 4, 1}; static uint16_t direct(int k) { return WRITE[newer][k]; }
 static std::atomic<int64_t> camNow[NPROP], camWant[NPROP];      // -1 = unknown / nothing to do
 static std::atomic<int> focusMove{0};                           // manual focus: steps to do, + far, - near
 static std::atomic<bool> wantRealign{false}, wantDump{false}; static std::string homeDir;
@@ -75,6 +77,7 @@ static double rankOf(int k, int64_t v) {                        // bigger = one 
 static std::atomic<int> wantKind{PACKED}, kindNow{PACKED}; static std::atomic<bool> kindOff{false}; static std::atomic<int> ringSlots{45};
 static std::mutex noteMu; static std::string fullNote;
 static std::atomic<bool> recordOk{false}, look60{false};      // may RawCam press the record button for 60? Off: 60 works without a recording. look60 = 60 was pressed again, look if the HDMI cable is in now
+static std::atomic<bool> soundWant{false}, soundCan{true};      // somebody listens to the camera's microphone / the sound can come the way the pictures come now
 static std::atomic<bool> freeOk{true};      // the button "60 without HDMI": our plugin tells the camera to make 60 without the cable
 static const char *const CABLE = "Plug in the HDMI cable for 60", *const NOCABLE = "60 did not start, plug in the HDMI cable", *const SWITCHON = "Switch on the button below, or plug in the HDMI cable";
 static void hint(const char *t) { std::lock_guard<std::mutex> l(noteMu); fullNote = t; }
@@ -89,10 +92,29 @@ static void toPacked(const std::string &why) {      // it did not work: back to 
 #include "feed.h"
 static Mail mail(FRAME, FULL, FRAME32, FW * FH, FRAME);
 #include "follow.h"
-// Click to focus. Column and row as the camera counts its screen (640 x 480). focusWay = how to tell the camera: 0 = not found out yet, clicks do nothing,
-// 1 = Sony's own command (0xD2DC), 2 = a tap through our plugin (REMOTE), 3 = pretend camera
-static std::atomic<int64_t> focusSpot{-1}; static std::atomic<int> focusWay{0};
-static uint32_t cameraSpot(double column, double row) { auto n = [](double v, int m) { return (uint32_t)std::min(m - 1, std::max(0, (int)(v * m))); }; return n(column, 640) << 16 | n(row, 480); }      // 0 to 1 on the sensor picture. NOT checked with the camera yet: the 480 rows may also have black bars
+#include "camout.h"
+// Focus with the camera's own functions, nothing of ours in between. Column and row as the camera counts its screen, 640 x 480:
+//   Flexible Spot: 0xD2DC puts the frame somewhere. The camera keeps it a little away from the edge.
+//   Wide and Zone: 0xD2E4 starts the camera's own Touch Tracking, 0xD2E5 = Tracking Cancel. While it tracks, the camera calls its area Wide and does not let it be changed.
+//   0x1009 (0xFFFFC002) = the camera's small picture. In front of it is the list of the frames it draws on its own screen: place and size, that is what we draw too.
+// The Zone can only be moved with our own plugin (REMOTE 5 and 6, the order of the camera's own menu): nine places, like on the camera. Without it the camera does not tell where it is. focusWay 2 = a tap through our plugin instead (REMOTE, old connection)
+static std::mutex askMu; static std::vector<std::array<uint32_t, 4>> askList;      // tests only: single questions to the camera
+enum { AREA_WIDE = 1, AREA_ZONE = 2, AREA_CENTER = 3, SPOT_S = 0x101, SPOT_M = 0x102, SPOT_L = 0x103, SPOT_MORE = 0x104 };      // Sony's numbers for the focus area
+static bool isSpot(int64_t a) { return a >= SPOT_S && a <= SPOT_MORE; }
+static std::atomic<int64_t> focusSpot{-1}, trackSpot{-1}, areaHeld{-1}; static std::atomic<int> focusWay{0};      // areaHeld = the area that was set before the tracking
+static std::atomic<bool> tracking{false}, trackOff{false}, framesOpen{false}; static std::atomic<double> trackAt{-99}, trackEnd{-99}, spotAt{-99};
+// After a "Tracking Cancel" the camera refuses new clicks for 3 to 4 seconds (answer 2019). So a click waits here until the camera takes it, 8 seconds at most.
+static std::atomic<bool> trackWait{false}, trackLost{false}; static std::atomic<double> trackNo{-99};      // wait = clicked, not taken yet; lost = taken, but the camera shows no frame any more; no = the camera never took it
+static std::atomic<bool> zoneCan{false}; static std::atomic<double> zoneWantAt{-99}; static std::atomic<int> zoneNow{-1}, zoneWant{-1};      // place of the Zone: 1 = top left, 5 = middle, 9 = bottom right
+static const int ZONECAM[10] = {0, 9, 2, 3, 8, 1, 4, 7, 6, 5};      // the camera counts another way: 1 = middle, then around like a clock from 2 = top to 9 = top left (measured on my camera)
+static int zoneOf(int cam) { for (int i = 1; i < 10; i++) if (ZONECAM[i] == cam) return i; return -1; }
+static const double ZONEX = .155, ZONEY = .195;      // one step of the Zone = one of its nine boxes, measured on the camera's screen
+struct Box { bool on = false; double x = 0, y = 0, w = 0, h = 0; };      // middle and size, 0 to 1 on the sensor picture
+static std::atomic<double> framesAsked{-99};      // an iPhone or iPad has its Focus page open
+static std::mutex boxMu; static Box spotBox = {true, .5, .5, .1531, .2056}, trackBox; static std::atomic<bool> spotSure{false};      // the place the camera remembers; sure = it has said so since the last change
+ static std::atomic<uint32_t> boxLooks{0}; static std::atomic<double> boxMs{0};
+static bool hasAreas() { return camNow[AREA] >= 0; }      // the newer connection tells the focus area
+static uint32_t cameraSpot(double column, double row) { auto n = [](double v, int m) { return (uint32_t)std::min(m - 1, std::max(0, (int)(v * m))); }; return n(column, 640) << 16 | n(row, 480); }      // 0 to 1 on the sensor picture. Not checked at the very top and bottom: the 480 rows may have black bars there
 // The values inside the camera's picture profile, only with our own plugin (REMOTE, 0x9F0D). RAW does not use them, HDMI and card recordings do
 static const bool PP_PROVEN = getenv("RAWCAM_PROFILE") != nullptr;      // becomes true when the numbers have been checked with the camera. Until then the page stays hidden
 enum { PP_FIRST = 345, PP_N = 28 }; static const int PP_NONE = INT32_MIN; static std::atomic<bool> ppThere{false}, ppOpen{false}; static std::atomic<int> ppNow[PP_N], ppWant[PP_N];
@@ -187,11 +209,16 @@ struct Camera {
         if (!send(0x1001, {}) || !container() || !container()) return false;
         uint32_t fl = 0;
         if (!ask(0x9F01, {}, &fl)) return false;
-        hasStatus = fl & (1u << 14); hasRemote = fl & (1u << 16); ppThere = hasRemote && PP_PROVEN; ppAt = 0; tempAt = tempNew = 0; tempCount = 0; bodyC10 = cellC10 = -1;      // only our own plugin version has it
+        hasStatus = fl & (1u << 14); hasRemote = fl & (1u << 16); ppThere = hasRemote && PP_PROVEN; zoneCan = false; zoneNow = zoneWant = -1; zoneTries = 0; zoneAsked = zoneSet = zoneLookAt = 0; zoneSeen = zoneSure = false; ppAt = 0; tempAt = tempNew = 0; tempCount = 0; bodyC10 = cellC10 = -1;      // only our own plugin version has it
         // Bit 5 (Movie HD 30p) can stay off even when RAW runs fine (seen on a ZV-E10 with firmware 2.03), so it is not a stop sign.
-        cmd(0x1002, {1}); remote = cmd(0x9201, {1, 0, 0}) == 0x2001 && cmd(0x9201, {2, 0, 0}) == 0x2001 && cmd(0x9202, {0xC8}) == 0x2001 && cmd(0x9201, {3, 0, 0}) == 0x2001;
+        for (int i = 0; i < 3; i++) {      // the newer kind first. A connection that was never closed keeps its old kind, so close it and ask again
+            newer = !recordOk && i < 2; cmd(0x1003, {}); usleep(150000); if (err.size() && err != "camera said no") return false; err.clear();
+            cmd(0x1002, {1}); remote = cmd(0x9201, {1, 0, 0}) == 0x2001 && cmd(0x9201, {2, 0, 0}) == 0x2001 && (newer ? cmd(0x9202, {300, 1}) : cmd(0x9202, {0xC8})) == 0x2001 && cmd(0x9201, {3, 0, 0}) == 0x2001;
+            for (auto &v : camNow) v = -1; wholeList = true; smallView = tracking = trackWait = trackLost = false; trackLater = -1; if (remote && (!newer || (readSettings() && camNow[AREA] >= 0))) break;
+        }
+        if (newer) say("camera settings: the newer connection");
         say(remote ? "camera settings: connected" : "camera settings: not available"); err.clear();
-        hasStream = can60(fl); if (!cleanUp()) return false;
+        hasStream = can60(fl); hasSound = fl & (1u << 19); if (!cleanUp()) return false;
         if (!hdFirst()) return false;
         streaming = true;
         if (!ask(0x9F03, {3, 0})) return false;          // sensor RAW, we are the reader
@@ -261,8 +288,9 @@ struct Camera {
         return u16(buf.data() + 6);
     }
     bool remote = false; std::vector<uint8_t> rep;
+    const bool chatty = getenv("RAWCAM_CHATTY"); bool wholeList = true;      // the newer connection: the first time everything, then only what changed (often under 100 bytes). A change shows up one question later
     bool readSettings() {
-        if (cmd(0x9209, {}, nullptr, 0, &rep) != 0x2001) return false;
+        if ((newer ? cmd(0x9209, {wholeList ? 0u : 1u}, nullptr, 0, &rep) : cmd(0x9209, {}, nullptr, 0, &rep)) != 0x2001) return false; wholeList = false;
         if (wantDump.exchange(false)) if (FILE *f = fopen((homeDir + "/camera_settings.bin").c_str(), "wb")) { fwrite(rep.data(), 1, rep.size(), f); fclose(f); }
         size_t pos = 8; bool ok = true; static const int SZ[9] = {0, 1, 1, 2, 2, 4, 4, 8, 8};
         auto val = [&](uint16_t t) -> int64_t {
@@ -280,15 +308,36 @@ struct Camera {
             val(t); int64_t cur = val(t); if (!ok || pos >= rep.size()) break;
             uint8_t form = rep[pos++]; std::vector<int64_t> opts;
             if (form == 1) { val(t); val(t); val(t); }
-            else if (form == 2) { if (pos + 2 > rep.size()) break; int n = u16(&rep[pos]); pos += 2; while (n-- && ok) opts.push_back(val(t)); }
+            else if (form == 2) { if (pos + 2 > rep.size()) break; int n = u16(&rep[pos]); pos += 2; while (n-- && ok) opts.push_back(val(t)); if (newer) { if (pos + 2 > rep.size()) break; n = u16(&rep[pos]); pos += 2; while (n-- && ok) val(t); } }      // newer: first what can be picked now, then everything there is
             if (code == 0xD21D) cardState = cur; if (code == 0xD242) { movieNow = cur; movieCan = opts; } if (code == 0xD24A) cardLeft = cur;
-            for (int k = 0; k < NPROP; k++) if (PROP[k] == code) camNow[k] = cur;
-            if (opts.size()) for (int k = 0; k < NPROP; k++) if (DIRECT[k] == code) { std::lock_guard<std::mutex> l(listMu); allowed[k] = opts; }
+            for (int k = 0; k < NPROP; k++) if (PROP[k] == code) { if (chatty && camNow[k] != cur) say("  %.2f camera says %04X = %llX", now(), code, cur); camNow[k] = cur; }
+            if (code == 0xD285 && cur == 1 && !tracking && now() - trackEnd > 10) { say("the camera is tracking something"); tracking = true; trackSeen = true; trackAt = now(); areaHeld = -1; }      // started on the camera itself, or still from before
+            if (opts.size()) for (int k = 0; k < NPROP; k++) if ((direct(k) ?: PROP[k]) == code) { std::lock_guard<std::mutex> l(listMu); allowed[k] = opts; }
         }
         return true;
     }
     struct Step { bool busy; int64_t from; int dir, fails; double t; } st[NPROP] = {};
-    double lastRead = 0;
+    double lastRead = 0, lookedAt = 0, trackLaterAt = 0, trackAsked = 0, trackTook = 0; int64_t trackLater = -1, trackLast = -1; int trackTry = 0, trackAgain = 0; bool smallView = false, trackSeen = false; double zoneAsked = 0, zoneSet = 0, zoneLookAt = 0; bool zoneSeen = false, zoneSure = false; int zoneTries = 0;
+    bool zone() {      // one question about the Zone, or its new place
+        const int v = zoneWant; zoneAsked = now();
+        if (!zoneCan) { zoneTries++; if (cmd(0x9F0D, {0, 0}, nullptr, 0, &rep) != 0x2001) return err.empty(); zoneCan = rep.size() >= 12 && !u32(&rep[0]) && (u32(&rep[4]) & 4); if (zoneCan || zoneTries == 1) say(zoneCan ? "the Zone can be moved from here" : "this camera plugin cannot move the Zone"); if (zoneCan) zoneLookAt = now(); return true; }
+        const double t = now(); if (v > 0 ? cmd(0x9F0D, {6, 1u << 16 | (uint32_t)ZONECAM[std::min(v, 9)]}, nullptr, 0, &rep) != 0x2001 : cmd(0x9F0D, {5, 0}, nullptr, 0, &rep) != 0x2001) return err.empty(); const int r = rep.size() >= 4 ? (int)u32(&rep[0]) : -99; const bool ok = !r && rep.size() >= 48; auto w = [&](int i) { return (int)u32(&rep[4 + 4 * i]); };
+        if (v > 0) { int e = v; zoneWant.compare_exchange_strong(e, -1); say("Zone to place %d: %s, %.0f ms", v, ok ? "done" : r == -3 ? "the camera is in its menu or records" : "the camera said no", (now() - t) * 1000); if (ok) { zoneNow = v; zoneSet = now(); zoneLookAt = zoneSure ? 0 : zoneSet + 1.2; } else trackNo = now(); return true; }
+        zoneLookAt = ok ? 0 : now() + 3; if (!ok) return true; const int is = zoneOf(w(3)) > 0 ? zoneOf(w(3)) : zoneOf(w(2)); if (zoneSet > 0) zoneSure = is == zoneNow;      // it went where it was sent: after that no more asking, every question makes pictures late
+        if (is != zoneNow || chatty) say("focus area inside the camera: kind %d/%d, Zone %d/%d, spot %d/%d, wide %d/%d %d/%d, %.0f ms", w(0), w(1), w(2), w(3), w(4), w(5), w(6), w(7), w(8), w(9), (now() - t) * 1000); zoneNow = is; if (is < 0) { zoneCan = false; zoneTries = 9; } return true;
+    }
+    bool readBoxes() {      // the frames the camera draws on its own screen. Four lists: focus frames, faces, tracking, framing
+        if (!smallView) { smallView = true; uint8_t one = 1; return cmd(0x9205, {0xD26A}, &one, 1) != 0; }      // the picture behind the list is not used: 24 KB instead of 80
+        const double t = now(); if (!cmd(0x1009, {0xFFFFC002}, nullptr, 0, &rep)) return false; boxMs = boxMs * .8 + (now() - t) * 200; if (rep.size() < 100) return true; const size_t at = u32(&rep[8]), n = u32(&rep[12]); if (n < 56 || at + n > rep.size() || n > 4096) return true;
+        Box spot, track; size_t p = at + 56; const size_t end = at + n; for (int g = 0; g < 4 && p + 16 <= end; g++) {
+            const double wide = std::max(1u, u32(&rep[p])), tall = std::max(1u, u32(&rep[p + 4])); const int many = u16(&rep[p + 8]); p += 16;
+            for (int i = 0; i < many && p + 24 <= end; i++, p += 24) { Box b; b.on = true; b.x = u32(&rep[p + 8]) / wide; b.y = u32(&rep[p + 12]) / tall; b.h = u32(&rep[p + 16]) / tall; b.w = u32(&rep[p + 20]) / wide; if (b.x > 1 || b.y > 1 || b.w > 1 || b.h > 1) continue; if (g == 0 && !spot.on) spot = b; if (g == 2 && !track.on) track = b; } }
+        boxLooks++; std::lock_guard<std::mutex> l(boxMu); if (spot.on && now() - spotAt > .4) { spotBox = spot; spotSure = true; }      // right after a click the old place may still come
+        if (track.on) { if (tracking) { if (!trackWait) trackBox = track; if (trackLost.exchange(false)) say("the camera has found it again"); } trackAt = now(); trackSeen = true; } else if (tracking) {      // no frame: hidden for a moment, or over
+            if (!trackSeen && trackAgain < 2 && now() - trackTook > 1.2) { trackAgain++; trackLater = trackLast; trackLaterAt = 0; return true; }      // taken, but nothing came: a click just behind a cancel gets swallowed. Once more
+            if (now() - trackAt > (trackSeen ? .6 : 1.5)) trackBox.on = false; if (now() - trackAt > 3 && !trackLost.exchange(true)) say("the camera has lost it");
+            if (now() - trackAt > 10) { say("still nothing, so tracking goes off"); trackOff = true; } } return true;      // not sooner: a new click works at once while it is on, but not right after a cancel. Without this the camera holds on to nothing for minutes
+    }
     // called between two pictures: one small thing at a time, so no picture is lost
     bool settings() {
         const bool fast = kind == FAST || via60;         // at 60 only ONE question fits between two calls, or the pictures come late
@@ -304,23 +353,44 @@ struct Camera {
             for (int k = 0; k < PP_N; k++) if (int v = ppWant[k].exchange(PP_NONE); v != PP_NONE) { ppAt = 0; if (cmd(0x9F0D, {2, (uint32_t)(PP_FIRST + k) << 16 | (uint16_t)(int16_t)v}, nullptr, 0, &rep) != 0x2001) return false; say("picture profile value %d -> %d: %s", PP_FIRST + k, v, rep.size() >= 4 && !u32(&rep[0]) ? "done" : "the camera said no"); return true; }
             if (now() - ppAt > 1) { ppAt = now(); if (cmd(0x9F0D, {1, PP_N << 16 | PP_FIRST}, nullptr, 0, &rep) != 0x2001) return false; const bool ok = rep.size() >= 4 + 4 * PP_N && !u32(&rep[0]); for (int k = 0; k < PP_N; k++) ppNow[k] = ok ? (int)u32(&rep[4 + 4 * k]) : PP_NONE; return true; }
         }
-        if (int64_t f = focusSpot.exchange(-1); f >= 0 && (focusWay == 1 || (focusWay == 2 && hasRemote))) {
-            uint32_t v = (uint32_t)f; const uint16_t a = focusWay == 1 ? cmd(0x9207, {0xD2DC}, &v, 4) : cmd(0x9F0D, {3, v}, nullptr, 0, &rep); if (!a) return false;
-            say("focus at column %u, row %u: answer %04X %d", v >> 16, v & 0xFFFF, a, focusWay == 2 && rep.size() >= 4 ? (int)u32(&rep[0]) : 0); return true;
+        { std::array<uint32_t, 4> a{}; { std::lock_guard<std::mutex> l(askMu); if (askList.size()) { a = askList[0]; askList.erase(askList.begin()); } } if (a[0]) { const uint16_t r = cmd(a[0], {a[1]}, &a[3], a[2]); say("asked %04X %04X = %X: answer %04X", a[0], a[1], a[3], r); return err.empty(); } }
+        bool first = false; for (int k : {FOCUS, AREA, ZOOM}) first |= camWant[k] >= 0 && camWant[k] != camNow[k] && !st[k].busy;      // the kind of area goes out before the place
+        if (newer && hasAreas()) {      // the camera's own tracking
+            if (trackOff.exchange(false)) { trackLater = -1; trackTry = 0; trackWait = trackLost = false; if (tracking) {      // like the camera's own "Tracking Cancel": pressed and let go. Not when the camera has not taken the click yet, that would only block it longer
+                uint16_t v = 2; const uint16_t r = cmd(0x9207, {0xD2E5}, &v, 2); if (!r) return false; v = 1; if (!cmd(0x9207, {0xD2E5}, &v, 2)) return false; say("tracking off: answer %04X", r); tracking = false; trackEnd = now(); { std::lock_guard<std::mutex> l(boxMu); trackBox.on = false; }
+                if (camWant[AREA] >= 0) { uint16_t w = (uint16_t)camWant[AREA]; st[AREA].busy = true; st[AREA].t = now(); if (!cmd(0x9205, {0xD22C}, &w, 2)) return false; } return true; }
+            }
+            int64_t f = first ? -1 : trackSpot.exchange(-1); if (f >= 0) { trackTry = trackAgain = 0; trackLater = -1; trackAsked = now(); } else if (!first && trackLater >= 0 && now() > trackLaterAt) { f = trackLater; trackLater = -1; }
+            if (f >= 0) {
+                uint32_t v = (uint32_t)f; const uint16_t r = cmd(0x9207, {0xD2E4}, &v, 4); if (!r) return false; if (r == 0x2001 || !trackTry) say("track at column %u, row %u: answer %04X%s", v >> 16, v & 0xFFFF, r, r == 0x2001 ? trackTry ? " (after waiting)" : trackAgain ? " (once more)" : "" : ", the camera is busy");
+                if (r == 0x2001) { if (trackSpot < 0) trackWait = false; trackTry = 0; tracking = true; trackLost = trackSeen = false; trackLast = f; trackAt = trackTook = now(); lookedAt = now() + .3; }      // its frame comes after about .4 s
+                else if (now() - trackAsked < 8) { if (!trackTry++) { uint8_t four = 4; if (!cmd(0x9205, {0xD283}, &four, 1)) return false; } trackLater = f; trackLaterAt = now() + .25; trackAt = now(); }      // refused: busy, or remote touch stands on something else (4 = tracking)
+                else { say("the camera never took it"); trackTry = 0; trackNo = now(); trackWait = false; if (!tracking) { std::lock_guard<std::mutex> l(boxMu); trackBox.on = false; } } return true;
+            }
+            const bool inZone = framesOpen && camNow[AREA] == AREA_ZONE && !tracking; if (inZone && !zoneSeen) zoneLookAt = now(); zoneSeen = inZone;      // the question makes some pictures late (up to 0.1 s), so only when the page opens and once after a move, never all the time
+            if (hasRemote && !first && !tracking && !trackWait && camNow[AREA] == AREA_ZONE && now() - trackEnd > 3 && ((zoneWant > 0 && now() - zoneWantAt > .12) || (zoneCan ? (inZone || zoneNow < 0) && zoneLookAt > 0 && now() >= zoneLookAt : zoneTries < 5 && now() - zoneAsked > 3))) return zone();
+            const bool hot = tracking || now() - trackAt < 1; if (hot || (framesOpen && isSpot(camWant[AREA] >= 0 ? camWant[AREA] : camNow[AREA]))) if (now() - lookedAt > (hot ? trackLost ? .3 : .09 : now() - spotAt < (spotSure ? 3 : 8) ? .25 : 2) && !(fast && now() - lastRead > (hot ? 1.2 : .6))) { lookedAt = now(); return readBoxes(); }
+        }
+        if (int64_t f = first ? -1 : focusSpot.exchange(-1); f >= 0 && ((newer && hasAreas()) || (focusWay == 2 && hasRemote))) {
+            const bool own = newer && hasAreas(); uint32_t v = (uint32_t)f; const uint16_t a = own ? cmd(0x9207, {0xD2DC}, &v, 4) : cmd(0x9F0D, {3, v}, nullptr, 0, &rep); if (!a) return false;
+            say("focus at column %u, row %u: answer %04X %d", v >> 16, v & 0xFFFF, a, !own && rep.size() >= 4 ? (int)u32(&rep[0]) : 0); return true;
         }
         if (!remote) return true;
         bool todo = focusMove != 0; for (int k = 0; k < NPROP; k++) todo |= camWant[k] >= 0;
         double t = now();
-        if (t - lastRead > (todo ? 0.05 : via60 ? 3.0 : fast ? 20.0 : 1.0)) { lastRead = t; if (!readSettings()) return err.empty(); if (fast && !todo) return true; }
-        if (int m = focusMove) { int one = m > 0 ? std::min(m, 7) : std::max(m, -7); int16_t v = one; focusMove -= one; if (!cmd(0x9207, {0xD2D1}, &v, 2)) return false; }
+        if (wantDump) wholeList = true; if (t - lastRead > (todo ? 0.05 : newer ? 0.4 : via60 ? 3.0 : fast ? 20.0 : 1.0)) { lastRead = t; if (!readSettings()) return err.empty(); if (fast && !todo) return true; }
+        if (focusMove && camNow[FOCUS] != 1) { if (camWant[FOCUS] != 1) focusMove = 0; }      // steps wait until the lens is really in manual, before that the camera refuses them
+        else if (int m = focusMove) { int one = m > 0 ? std::min(m, 7) : std::max(m, -7); int16_t v = one; focusMove -= one; const uint16_t a = cmd(0x9207, {0xD2D1}, &v, 2); if (chatty) say("  %.2f focus step %+d: answer %04X", now(), one, a); if (!a) return false; }
         for (int k = 0; k < NPROP; k++) {
             int64_t want = camWant[k], cur = camNow[k]; Step &s = st[k];
-            if (want < 0) { s = {}; continue; }
+            if (want < 0) { s = {}; continue; } if (k == AREA && (tracking || trackOff)) continue;      // during tracking the camera calls every area Wide
+            if (k == AREA && now() - trackEnd < 2.6) { if (!s.busy || t - s.t > .4) { uint16_t w = (uint16_t)want; s.busy = true; s.t = t; if (!cmd(0x9205, {0xD22C}, &w, 2)) return false; } continue; }      // and right after the end it may not listen yet: written a few times, checked later
+            if (k == AREA && camWant[ZOOM] >= 0 && camNow[ZOOM] != camWant[ZOOM]) continue;      // with the digital zoom on, the camera only knows the middle
             if (cur == want) { camWant[k] = -1; continue; }
-            if (DIRECT[k]) {                             // these take the value directly
-                if (s.busy && t - s.t < 1.5) continue;
+            if (direct(k)) {                             // these take the value directly
+                if (s.busy && t - s.t < (newer ? 2.8 : 1.5)) continue;      // the newer connection tells about a change 1.6 to 2.3 s later
                 if (s.fails++ >= 2) { say("camera does not take this value"); camWant[k] = -1; continue; }
-                uint32_t v = (uint32_t)want; s.busy = true; s.t = t; if (!cmd(0x9205, {DIRECT[k]}, &v, k == FOCUS ? 2 : 4)) return false;
+                uint32_t v = (uint32_t)want; s.busy = true; s.t = t; const uint16_t a = cmd(0x9205, {direct(k)}, &v, BYTES[k]); if (chatty) say("  %.2f setting %04X = %X: answer %04X", now(), direct(k), v, a); if (!a) return false;
                 continue;
             }
             if (s.busy) {                                // the f-stop only knows "one up" and "one down"
@@ -381,7 +451,7 @@ struct Camera {
 #include "sixty.h"
     // pulls up to n frames. Which one is shown, and when, is up to the waiting line (feed.h)
     bool pull(uint32_t &lastSeq, bool &gotFrame) {
-        gotFrame = false;
+        gotFrame = false; soundCan = true;
         if (!send(0x9F07, {waiting > 1 ? 4u : 2u, 35})) return false;   // behind? take more at once
         uint32_t n = container(); if (!n) return false;
         if (u16(buf.data() + 4) != 2) return fail("camera stopped sending");
@@ -394,6 +464,7 @@ struct Camera {
             if (pos + (size_t)fb + ab > n) return fail("broken packet");
             const uint8_t *f = buf.data() + pos + ((lay & 1) ? 0 : ab);
             pos += (size_t)fb + ab;
+            if (ab) ears.put(buf.data() + pos - ((lay & 1) ? ab : (size_t)fb + ab), ab);
             camDrops = u32(q + 28);
             if (!fb) continue;
             if (w != W || (int)hh != rowsOf(kind) || enc != (kind == FULLRAW ? 1u : 2u) || fb < mail.bytes[kind]) { if (now() - kindAt < 2) continue; return fail("camera is in another RAW format, set it to HD 30p"); }      // right after a switch: one from before
@@ -411,7 +482,7 @@ struct Camera {
         kind = PACKED; onAir = via60 = false; mail.period = 1001.0 / 30000; ppThere = false;
         if (free60) { if (fine && err.empty()) order(2); free60 = false; }
         if (streaming) { streaming = false; ask(0x9F04, {1}); }
-        if (pipe) { if (pipe->stop()) delete pipe; pipe = nullptr; }
+        if (pipe) { err.clear(); cmd(0x1003, {}); err.clear(); if (pipe->stop()) delete pipe; pipe = nullptr; }      // end the session (needs the pipe), or the next connection gets the old kind
         libusb_release_interface(h, intf); libusb_close(h); h = nullptr; bodyC10 = cellC10 = -1; liveSince = 0;
         say("camera released");
     }
@@ -524,6 +595,8 @@ static Mode modeOf(int gamma, int colour) {
 
 // ---------------------------------------------------------------- app
 #include "okie_ui.h"
+#include "okie_dock.h"
+#include "areas.h"
 #import "okie_curve.h"
 #include "okie_code.h"
 #include "remote.h"
@@ -547,22 +620,42 @@ static const Knob KNOBS[] = {
     {@"look",     @"Strength",   0, 1, 1,           G_LUT,    .01, 0, 100,   @"%.0f"},
 };
 struct Adj { NSString *key, *title, *tip; double lo, hi, def, step; };      // one SLIDER line of shaders.metal
-static const CGFloat PANELMIN = 380, FEEDMIN = 340, PANEL = 440;      // my wide thermostat: glass column 451 next to the picture
+static const CGFloat PANELMIN = 380, FEEDMIN = 300, PANEL = 440, PANELLOW = 600, SMALLEST = .72;      // PANELLOW = the lowest height the controls were drawn for. In a lower window they get smaller, down to SMALLEST; after that the picture stands alone
+enum { BESIDE, ALONE, ONLY };      // the controls stand beside the picture. No room for both: the picture alone or only the controls, you pick with the round button (setting "small")
+struct Share { int way = ALONE; double pw = 0, k = 1; };      // their size in the window, and how small they are drawn
+static void fit(NSView *v, double x, double y, double w, double h, double k) { v.frame = NSMakeRect(round(x), round(y), w * k, h * k); [v setBoundsSize:NSMakeSize(w, h)]; }      // drawn for w x h, shown k times as big
 static const int64_t FSTOPS[] = {140, 160, 180, 200, 220, 250, 280, 320, 350, 400, 450, 500, 560, 630, 710, 800, 900, 1000, 1100, 1300, 1400, 1600};
 
-@interface Screen : NSView @property (weak) CALayer *pic; @property int turn; @property (nonatomic) bool grid; @property (copy) bool (^clicked)(double x, double y); @end        // the viewfinder: keeps the picture's shape
-@implementation Screen { CAShapeLayer *lines, *ring; NSPoint downAt; }
+@interface Screen : NSView @property (weak) CALayer *pic; @property int turn; @property (nonatomic) bool grid; @property (copy) bool (^clicked)(double x, double y, bool twice); @property (copy) void (^scrolled)(NSEvent *e); @property (copy) bool (^pulled)(double dx, double dy, bool first); - (void)frames:(NSArray<NSArray<NSNumber *> *> *)list; - (NSRect)picRect; @end        // the viewfinder: keeps the picture's shape
+@implementation Screen { CAShapeLayer *lines, *ring, *corners, *arrows; NSPoint downAt; bool grabbed; NSArray<NSArray<NSNumber *> *> *marked; int markedTurn; NSRect markedIn; }
 - (NSRect)picRect { CGFloat w = self.bounds.size.width, h = self.bounds.size.height; bool side = self.turn % 180 != 0; CGFloat k = side ? fmin(w / H, h / W) : fmin(w / W, h / H), pw = (side ? H : W) * k, ph = (side ? W : H) * k; return NSMakeRect((w - pw) / 2, (h - ph) / 2, pw, ph); }
 - (BOOL)acceptsFirstMouse:(NSEvent *)e { return getenv("RAWCAM_TEST") != nullptr; }      // the click that brings the window to the front must not move the focus
-- (void)mouseDown:(NSEvent *)e { downAt = e.locationInWindow; }
+- (void)mouseDown:(NSEvent *)e { downAt = e.locationInWindow; grabbed = false; }
+- (void)mouseDragged:(NSEvent *)e {      // pulling on the picture: moves the Zone. The way from the start, 0 to 1 of the picture you see
+    const NSPoint q = e.locationInWindow; if (!self.pulled || (!grabbed && hypot(q.x - downAt.x, q.y - downAt.y) <= 4)) return; const NSRect r = [self picRect]; const bool first = !grabbed; grabbed = true; if (r.size.width > 1) self.pulled((q.x - downAt.x) / r.size.width, (downAt.y - q.y) / r.size.height, first);
+}
 - (void)mouseUp:(NSEvent *)e {      // a click, not a pull. x and y: 0 to 1 from the top left of the picture you see
     NSPoint q = e.locationInWindow; if (hypot(q.x - downAt.x, q.y - downAt.y) > 4 || !self.clicked) return; NSPoint p = [self convertPoint:q fromView:nil]; NSRect r = [self picRect]; if (!NSPointInRect(p, r)) return;
-    if (self.clicked((p.x - r.origin.x) / r.size.width, 1 - (p.y - r.origin.y) / r.size.height)) [self ringAt:p];
+    if (self.clicked((p.x - r.origin.x) / r.size.width, 1 - (p.y - r.origin.y) / r.size.height, e.clickCount == 2)) [self ringAt:p];
 }
+- (void)scrollWheel:(NSEvent *)e { if (self.scrolled) self.scrolled(e); else [super scrollWheel:e]; }      // two fingers on the touchpad
 - (void)ringAt:(NSPoint)p {      // like on a phone: a ring closes around the place and goes away
     tock(); [CATransaction begin]; [CATransaction setDisableActions:YES]; [ring removeFromSuperlayer]; ring = [CAShapeLayer layer]; ring.bounds = CGRectMake(0, 0, 64, 64); ring.position = p; CGPathRef c = CGPathCreateWithEllipseInRect(CGRectMake(1, 1, 62, 62), NULL); ring.path = c; CGPathRelease(c); ring.fillColor = nil; ring.strokeColor = white(.95).CGColor; ring.lineWidth = 1.6; ring.shadowOpacity = .5; ring.shadowRadius = 3; ring.shadowOffset = CGSizeZero; ring.opacity = 0; [self.layer addSublayer:ring];
     CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:@"transform.scale"]; a.fromValue = @1.45; a.toValue = @1; a.duration = .26; a.timingFunction = [CAMediaTimingFunction functionWithControlPoints:.2 :.8 :.2 :1]; [ring addAnimation:a forKey:@"in"];
     CAKeyframeAnimation *o = [CAKeyframeAnimation animationWithKeyPath:@"opacity"]; o.values = @[@0, @1, @1, @0]; o.keyTimes = @[@0, @.1, @.75, @1]; o.duration = getenv("RAWCAM_TEST") ? 6 : 1.6; [ring addAnimation:o forKey:@"out"]; [CATransaction commit];
+}
+- (void)frames:(NSArray<NSArray<NSNumber *> *> *)list {      // drawn like on the camera's screen. Kind 0 = only the four corners, straight; 1 = the whole frame of the tracking; 2 = the same, dim, still waiting for the camera; 4 to 7 = the white arrows of the Zone: left, up, right, down
+    const int turn = self.turn; if ([list isEqual:marked] && markedTurn == turn && NSEqualRects(markedIn, self.bounds)) return; const bool same = marked.count == list.count && list.count && [marked[0][0] isEqual:list[0][0]] && markedTurn == turn && NSEqualRects(markedIn, self.bounds); marked = list; markedTurn = turn; markedIn = self.bounds;
+    if (!corners) { corners = [CAShapeLayer layer]; corners.fillColor = nil; corners.strokeColor = white(.96).CGColor; corners.lineCap = kCALineCapButt; corners.lineJoin = kCALineJoinMiter; corners.shadowOpacity = .55; corners.shadowRadius = 1.5; corners.shadowOffset = CGSizeZero; corners.opacity = 0; [self.layer addSublayer:corners]; arrows = [CAShapeLayer layer]; arrows.fillColor = white(.96).CGColor; arrows.shadowOpacity = .55; arrows.shadowRadius = 1.5; arrows.shadowOffset = CGSizeZero; [self.layer addSublayer:arrows]; }
+    if (!list.count) { corners.opacity = 0; arrows.path = nil; return; } const NSRect r = [self picRect]; const CGFloat line = fmin(3, fmax(1.6, fmax(r.size.width, r.size.height) / 380)); CGMutablePathRef p = CGPathCreateMutable(), tips = CGPathCreateMutable();
+    for (NSArray<NSNumber *> *a in list) {
+        const double x = a[1].doubleValue, y = a[2].doubleValue, w = a[3].doubleValue, h = a[4].doubleValue; const CGRect b = turn == 90 ? CGRectMake(1 - y - h, x, h, w) : turn == 270 ? CGRectMake(y, 1 - x - w, h, w) : turn == 180 ? CGRectMake(1 - x - w, 1 - y - h, w, h) : CGRectMake(x, y, w, h);
+        CGRect q = CGRectInset(CGRectMake(r.origin.x + b.origin.x * r.size.width, r.origin.y + (1 - b.origin.y - b.size.height) * r.size.height, b.size.width * r.size.width, b.size.height * r.size.height), line / 2, line / 2);
+        if (const int k = a[0].intValue; k >= 4) { const CGFloat s = fmax(13, .0135 * fmax(r.size.width, r.size.height) + 5) / 2, mx = CGRectGetMidX(q), my = CGRectGetMidY(q), g = (k - 4 + turn / 90) % 4 * M_PI / 2; for (int i = 0; i < 3; i++) { const CGFloat u = i ? s * .8 : -s * .8, v = i ? (i == 1 ? -s : s) : 0, px = mx + u * cos(g) - v * sin(g), py = my - u * sin(g) - v * cos(g); i ? CGPathAddLineToPoint(tips, NULL, px, py) : CGPathMoveToPoint(tips, NULL, px, py); } CGPathCloseSubpath(tips); continue; }
+        if (a[0].intValue) { CGPathAddRect(p, NULL, q); continue; }
+        const CGFloat L = fmax(5, fmin(q.size.width, q.size.height) * .17), X0 = CGRectGetMinX(q), X1 = CGRectGetMaxX(q), Y0 = CGRectGetMinY(q), Y1 = CGRectGetMaxY(q), h2 = line / 2; auto corner = [&](CGFloat cx, CGFloat cy, int sx, int sy) { CGPathMoveToPoint(p, NULL, cx, cy + sy * (L + h2)); CGPathAddLineToPoint(p, NULL, cx, cy); CGPathAddLineToPoint(p, NULL, cx + sx * (L + h2), cy); }; corner(X0, Y0, 1, 1); corner(X1, Y0, -1, 1); corner(X0, Y1, 1, -1); corner(X1, Y1, -1, -1);
+    }
+    CGPathRef from = corners.presentationLayer.path ?: corners.path; [CATransaction begin]; [CATransaction setDisableActions:YES]; corners.lineWidth = line; if (same && from) { CABasicAnimation *m = [CABasicAnimation animationWithKeyPath:@"path"]; m.fromValue = (__bridge id)from; m.duration = .18; [corners addAnimation:m forKey:@"path"]; } else [corners removeAllAnimations]; corners.path = p; corners.opacity = [list[0][0] intValue] == 2 ? .45 : 1; arrows.path = tips; [CATransaction commit]; CGPathRelease(p); CGPathRelease(tips);
 }
 - (void)setGrid:(bool)g { _grid = g; self.needsLayout = YES; }
 - (void)layout {
@@ -587,6 +680,9 @@ static NSString *const FAVS = @"Favorites";      // the first LUT folder
     // iPad and iPhone (remote.h, remote_app.h)
     Remote remote; dispatch_queue_t viewQ; id<MTLComputePipelineState> viewPipe; id<MTLBuffer> viewBuf[3]; std::atomic<bool> viewBusy[3]; NSTimer *remoteTimer; NSString *remoteNo, *sentState, *sentOptions; NSDate *looksDate; NSMutableDictionary<NSString *, NSString *> *lutById; bool lutsNew, looksNew; int remoteWas; double fpsIn, fpsOut;
     Tap *remoteBtn, *remoteFresh, *remoteX; Board *remoteCard, *remotePaper; NSImageView *remoteCode; NSTextField *remoteTitle, *remoteNote, *remoteLink; Segments *remotePick;
+    // the camera for FaceTime and other apps, and the sound (camout.h, camout_app.h)
+    CamOut camOut; std::atomic<int> camShape, tallTurn; std::atomic<bool> cutWide, cutTall; std::atomic<double> camUp, camSide; std::atomic<bool> camSeen; id<MTLComputePipelineState> camPipe; CVMetalTextureCacheRef camCache; CVPixelBufferPoolRef camPool; int camPoolW; CVPixelBufferRef camOnCard; NSString *camShot, *soundName;
+    Tap *camBtn, *camX, *camSound; Board *camCard, *camScreen; CALayer *camLayer; Segments *camPick, *camFit; Slide *camSlide; NSTextField *camTitle, *camNote, *soundTitle, *soundNote;
     id<MTLDevice> dev; id<MTLCommandQueue> q;
     std::mutex pmu;                                              // guards everything the picture thread borrows from the window
     NSDictionary<NSString *, id<MTLComputePipelineState>> *pipes; id<MTLTexture> lut; Params P; MPSImageGaussianBlur *blur; NSString *photo; NSDate *shaderDate; std::vector<Adj> adj; CodeBox *codeBox; NSString *codeNow, *codeBefore; std::atomic<int> slowLeft, slowCount;
@@ -596,16 +692,16 @@ static NSString *const FAVS = @"Favorites";      // the first LUT folder
     MPSImageBilinearScale *scaler; CAMetalLayer *layer; SyphonMetalServer *syphon;
     NSWindow *win; Board *root, *panel; Screen *screen; Shade *shade; NSTextField *head, *headSub; CAGradientLayer *glassy; Wheel *wheel; Reel *reel; NSView *rule; Strip *strip, *folderStrip; Tabs *tabs; Segments *shape; NSScrollView *list; Slide *strength; NSMutableArray<Slide *> *slides; Grip *grip;
     NSTextField *pageName, *pageState, *eyebrow, *state, *number, *numbers; NSMutableDictionary<NSString *, Tap *> *modes; NSColor *accent; CGFloat numWide, numMax, eyeY; double gripFrom; bool turning, liveBad; NSString *liveText;
-    Tap *eyeBtn, *gridBtn, *turnBtn, *photoBtn, *panelBtn, *followBtn, *minus, *plus;
+    Dock *dock; id<MTLTexture> frostA, frostB; MPSImageGaussianBlur *frost; std::atomic<bool> frostOn, frostBusy; Tap *eyeBtn, *gridBtn, *turnBtn, *photoBtn, *panelBtn, *followBtn, *minus, *plus;
     int page, group; NSString *param, *devInfo; std::vector<int64_t> shownOptions; double touched, focusAt; NSTimer *camTimer, *saveTimer; double rollK;
     NSMutableDictionary *set; NSArray<NSString *> *lutFiles, *groupNames; NSMutableDictionary<NSString *, NSMutableArray *> *groups; NSInteger folderAt; NSArray<NSString *> *allNames; NSMutableDictionary<NSString *, NSString *> *called, *homeOf; NSMutableSet<NSString *> *hiddenOnes, *pickedLuts; NSMutableArray<NSString *> *binLuts, *binFolders; NSMutableDictionary<NSString *, NSArray *> *binned; int editing; NSString *editId, *backTo, *hintText; NSArray *planBefore; NSTextField *editHint, *nameField; Board *nameBox; void (^named)(NSString *);
     std::thread usb, pic; std::atomic<uint64_t> shown; std::atomic<bool> visible; std::atomic<double> gpuMs, lagMs; uint32_t lastSeqShown;
-    std::atomic<int> recLeft; FILE *recFile; uint32_t recCount; int recKind; NSString *recPath; Segments *quality, *freeSwitch; NSTextField *qualityName, *qualityNote, *freeName, *lineNote; Slide *line; Gauge *gauge; double tipAt; Mail::Tip tip;
+    std::atomic<int> recLeft; FILE *recFile; uint32_t recCount; int recKind; NSString *recPath; Segments *quality, *freeSwitch; NSTextField *qualityName, *qualityNote, *freeName, *lineNote; Slide *line; Gauge *gauge; Leds *meter; double tipAt; Mail::Tip tip;
     uint64_t lastShown; double lastT; id activity; double worstMs;
     // the Light page
-    Finder finder; Pan pan; double panAt; std::atomic<bool> following; std::atomic<int> viewTurn; std::atomic<double> cutTop; id<MTLComputePipelineState> seePipe, cutPipe, growPipe, blowPipe; id<MTLTexture> cleaned, rawBig; int colsNow; id<MTLBuffer> seeBuf; int ppShown;
+    Finder finder; AreaList *areas; Tap *cancelBtn; Pan pan; double panAt; std::atomic<bool> following; std::atomic<int> viewTurn; std::atomic<double> cutTop; id<MTLComputePipelineState> seePipe, cutPipe, growPipe, blowPipe; id<MTLTexture> cleaned, rawBig; int colsNow; id<MTLBuffer> seeBuf; int ppShown;
     id<MTLComputePipelineState> curvePipe, peekPipe, fullPipe; id<MTLBuffer> curveBuf, peekBuf; id<MTLTexture> curved; std::atomic<bool> peekOn, peekBusy; std::vector<uint8_t> peekPix; Graph peekGraph;
-    Curves curves; Board *light; CurveCard *card; NSMutableArray<Turn *> *turns; NSMutableArray<Shot *> *ready; Shot *autoBtn, *resetBtn; NSDictionary *before; double shotsAt; int peekTurn; NSDictionary *places; NSArray *sizes; NSRect pullFrom; int pullX, pullY; double pullPanel, pullSpare;
+    Curves curves; Board *light; CurveCard *card; NSMutableArray<Turn *> *turns; NSMutableArray<Shot *> *ready; Shot *autoBtn, *resetBtn; NSDictionary *before; double shotsAt; int peekTurn; NSDictionary *places; NSArray *sizes; Share shared;
 }
 
 // ---- picture side
@@ -642,7 +738,7 @@ static NSString *const FAVS = @"Favorites";      // the first LUT folder
         NSTextCheckingResult *m = [rx firstMatchInString:l options:0 range:NSMakeRange(0, l.length)]; if (!m) return [NSString stringWithFormat:@"%d: A slider line looks like this:  SLIDER(name, \"Name on the page\", 0, 1, 0.5, 0.01)", n];
         auto g = [&](int k) { NSRange q = [m rangeAtIndex:k]; return q.length && q.location != NSNotFound ? [l substringWithRange:q] : @""; }; Adj a = {g(1), g(2), g(7), g(3).doubleValue, g(4).doubleValue, g(5).doubleValue, g(6).doubleValue};
         if (a.hi <= a.lo) return [NSString stringWithFormat:@"%d: The highest value must be bigger than the lowest.", n]; if (a.step <= 0) return [NSString stringWithFormat:@"%d: The step must be bigger than 0.", n]; if (a.def < a.lo || a.def > a.hi) return [NSString stringWithFormat:@"%d: The normal value must be between %g and %g.", n, a.lo, a.hi];
-        for (auto &b : out) if ([b.key isEqual:a.key]) return [NSString stringWithFormat:@"%d: The name %@ is used twice.", n, a.key]; bool mine = false; for (auto &b : adj) mine |= [b.key isEqual:a.key]; if (!mine && [@[@"lut", @"look", @"lutOn", @"normal", @"gamma", @"gamut", @"profile", @"turn", @"view", @"grid", @"page", @"param", @"group", @"panelTall", @"panelWide", @"panelOff", @"curve", @"favLuts", @"lutPlan", @"lutFolders", @"lutRules", @"myLUT", @"myLook", @"rawFull", @"wide", @"sixty", @"noCable", @"recordFor60", @"follow", @"focusWay", @"seen", @"buffer", @"buffer60", @"bufferWait", @"remote", @"celsius", @"temp", @"iso", @"shutter", @"fstop", @"focus", @"stops", @"kelvin", @"tint", @"noise", @"glowSize", @"sat", @"shadows", @"sharp", @"contrast", @"highs", @"hue", @"glow", @"blacks", @"tab", @"wheel", @"strip", @"panel", @"name", @"folder", @"width", @"height"] containsObject:a.key]) return [NSString stringWithFormat:@"%d: The app already uses the name %@. Take another one.", n, a.key];
+        for (auto &b : out) if ([b.key isEqual:a.key]) return [NSString stringWithFormat:@"%d: The name %@ is used twice.", n, a.key]; bool mine = false; for (auto &b : adj) mine |= [b.key isEqual:a.key]; if (!mine && [@[@"lut", @"look", @"lutOn", @"normal", @"gamma", @"gamut", @"profile", @"turn", @"view", @"grid", @"page", @"param", @"group", @"panelTall", @"panelWide", @"panelOff", @"small", @"curve", @"favLuts", @"lutPlan", @"lutFolders", @"lutRules", @"myLUT", @"myLook", @"rawFull", @"wide", @"followFrom60", @"sixty", @"noCable", @"recordFor60", @"follow", @"focusWay", @"seen", @"buffer", @"buffer60", @"bufferWait", @"remote", @"camOut", @"camWhole", @"cutWide", @"cutTall", @"turnTall", @"camUp", @"camSide", @"camCard", @"sound", @"meter", @"celsius", @"temp", @"iso", @"shutter", @"fstop", @"focus", @"stops", @"kelvin", @"tint", @"noise", @"glowSize", @"sat", @"shadows", @"sharp", @"contrast", @"highs", @"hue", @"glow", @"blacks", @"tab", @"wheel", @"strip", @"panel", @"name", @"folder", @"width", @"height"] containsObject:a.key]) return [NSString stringWithFormat:@"%d: The app already uses the name %@. Take another one.", n, a.key];
         if (out.size() == 32) return [NSString stringWithFormat:@"%d: 32 sliders is the most.", n]; out.push_back(a);
     }
     return nil;
@@ -765,7 +861,8 @@ static NSString *const FAVS = @"Favorites";      // the first LUT folder
         }
         const bool look_ = peekOn && k % (4 * beat) == 0 && !peekBusy.exchange(true);      // 7 times a second, only while the Light page is open
         if (look_) { uint32_t pw = W / PEEK, off = (uint32_t)lround(top); [e setTexture:graded atIndex:0]; [e setBuffer:peekBuf offset:0 atIndex:1]; [e setBytes:&pw length:4 atIndex:2]; [e setBytes:&off length:4 atIndex:3]; [self encode:e pipe:peekPipe w:W / PEEK h:H / PEEK]; }
-        const bool see_ = R != H && fo && k % Finder::EVERY == 0 && !finder.busy.exchange(true);      // 6 times a second, only with Follow me
+        const bool see_ = R != H && fo && k % Finder::EVERY == 0 && !finder.busy;      // 6 times a second, only with Follow me
+        if (see_) finder.busy = true;
         if (see_) { uint32_t sw = W / Finder::SMALL; [e setTexture:soft atIndex:0]; [e setBuffer:seeBuf offset:0 atIndex:1]; [e setBytes:&sw length:4 atIndex:2]; [self encode:e pipe:seePipe w:sw h:R / Finder::SMALL]; }
         if (ct) { [e setTexture:graded atIndex:0]; [e setTexture:curved atIndex:1]; [e setBuffer:ct offset:0 atIndex:1]; [self encode:e pipe:curvePipe w:W h:R]; [e setBytes:&p length:sizeof p atIndex:0]; }
         [e setTexture:ct ? curved : graded atIndex:0]; [e setTexture:glowB atIndex:1]; [e setTexture:fin atIndex:2]; [self encode:e pipe:pp[@"output"] w:W h:R];
@@ -774,16 +871,19 @@ static NSString *const FAVS = @"Favorites";      // the first LUT folder
         const int views = k % beat ? 0 : [self viewsWanted]; if (views) [self encodeView:e from:p.view ? check : final_ sizes:views];      // the small live picture for the iPad and the iPhone, 30 times a second, only while somebody looks at it
         [e endEncoding];
         [syphon publishFrameTexture:final_ onCommandBuffer:cb imageRegion:NSMakeRect(0, 0, W, H) flipped:YES];
+        CVPixelBufferRef apps = [self camFrame:cb turn:turn];      // the same picture as a camera for FaceTime and other apps, only while that is on
         dispatch_semaphore_t sl = slots; double t0 = mail.takenAt;
         [cb addCompletedHandler:^(id<MTLCommandBuffer> b) { self->lagMs = (CACurrentMediaTime() - t0) * 1000; double ms = (b.GPUEndTime - b.GPUStartTime) * 1000; self->gpuMs = ms; self->shown++;
             if (self->slowLeft > 0) { self->slowLeft--; if (b.status == MTLCommandBufferStatusError || ms > 60) if (++self->slowCount == 3) { self->slowLeft = 0; dispatch_async(dispatch_get_main_queue(), ^{ [self tooSlow]; }); } }
-             dispatch_semaphore_signal(sl); if (views) [self viewsReady:views]; if (look_) [self looked]; if (tiles_) [self tilesReady]; if (see_) self->finder.look(self->seeBuf.contents, W / Finder::SMALL, R / Finder::SMALL, turn, tp); }];
+             dispatch_semaphore_signal(sl); if (apps) [self camDone:apps]; if (views) [self viewsReady:views]; if (look_) [self looked]; if (tiles_) [self tilesReady]; if (see_) self->finder.look(self->seeBuf.contents, W / Finder::SMALL, R / Finder::SMALL, turn, tp); }];
         [cb commit]; have = true; k++;
         if (ph) { [cb waitUntilCompleted]; [self writePNG:ph from:final_]; }
         if (self.still && (int)k == self.stillAt) { [cb waitUntilCompleted]; [self writePNG:self.still from:p.view ? check : final_]; dispatch_async(dispatch_get_main_queue(), ^{ [NSApp terminate:nil]; }); return; }
         if (visible && layer && (!is60(kind) || k & 1)) {      // at 60 the window shows every second picture, OBS gets all
             id<CAMetalDrawable> d = [layer nextDrawable];
-            if (d) { id<MTLCommandBuffer> c2 = [q commandBuffer]; [scaler encodeToCommandBuffer:c2 sourceTexture:p.view ? check : final_ destinationTexture:d.texture]; [c2 presentDrawable:d]; [c2 commit]; }
+            if (d) { id<MTLCommandBuffer> c2 = [q commandBuffer]; [scaler encodeToCommandBuffer:c2 sourceTexture:p.view ? check : final_ destinationTexture:d.texture]; [c2 presentDrawable:d];
+                if (frostOn && !frostBusy.exchange(true)) { [scaler encodeToCommandBuffer:c2 sourceTexture:p.view ? check : final_ destinationTexture:frostA]; [frost encodeToCommandBuffer:c2 sourceTexture:frostA destinationTexture:frostB]; dispatch_async(dispatch_get_main_queue(), ^{ self->frostBusy = false; [self->dock paint]; self->frostOn = [self->dock seen]; }); }      // the glass of the button bar, only while it can be seen
+                [c2 commit]; }
         }
     }
 }
@@ -812,7 +912,7 @@ static NSString *const FAVS = @"Favorites";      // the first LUT folder
     seeBuf = [dev newBufferWithLength:(W / Finder::SMALL) * (TALL / Finder::SMALL) * 4 options:MTLResourceStorageModeShared]; peekBuf = [dev newBufferWithLength:(W / PEEK) * (H / PEEK) * 4 options:MTLResourceStorageModeShared]; peekOn = peekBusy = false; shotsAt = 0; peekTurn = -1;
     { NSError *ce; id<MTLLibrary> l = [dev newLibraryWithSource:CURVE_CODE options:nil error:&ce]; curvePipe = [dev newComputePipelineStateWithFunction:[l newFunctionWithName:@"curve"] error:&ce]; peekPipe = [dev newComputePipelineStateWithFunction:[l newFunctionWithName:@"peek"] error:&ce]; fullPipe = [dev newComputePipelineStateWithFunction:[l newFunctionWithName:@"unpackFull"] error:&ce]; seePipe = [dev newComputePipelineStateWithFunction:[l newFunctionWithName:@"see"] error:&ce]; cutPipe = [dev newComputePipelineStateWithFunction:[l newFunctionWithName:@"cut"] error:&ce]; growPipe = [dev newComputePipelineStateWithFunction:[l newFunctionWithName:@"grow"] error:&ce]; blowPipe = [dev newComputePipelineStateWithFunction:[l newFunctionWithName:@"blow"] error:&ce]; modePipe = [dev newComputePipelineStateWithFunction:[l newFunctionWithName:@"picturemode"] error:&ce]; shrinkPipe = [dev newComputePipelineStateWithFunction:[l newFunctionWithName:@"shrink"] error:&ce]; tilePipe = [dev newComputePipelineStateWithFunction:[l newFunctionWithName:@"tile"] error:&ce]; if (!modePipe || !shrinkPipe || !tilePipe || !curvePipe || !peekPipe || !fullPipe || !seePipe || !cutPipe || !growPipe || !blowPipe) { say("curve code: %s", ce.localizedDescription.UTF8String); exit(1); } }
     tinyIn = [self tex:MTLPixelFormatRGBA16Float w:W / PEEK h:H / PEEK]; tinyMode = [self tex:MTLPixelFormatRGBA16Float w:W / PEEK h:H / PEEK]; tinyOut = [self tex:MTLPixelFormatRGBA16Float w:W / PEEK h:H / PEEK]; tileBuf = [dev newBufferWithLength:(W / PEEK) * (H / PEEK) * 4 * NREADY options:MTLResourceStorageModeShared]; tilesOn = tilesBusy = false;
-    final_ = [self tex:MTLPixelFormatBGRA8Unorm w:W h:H]; check = [self tex:MTLPixelFormatBGRA8Unorm w:W h:H]; scaler = [[MPSImageBilinearScale alloc] initWithDevice:dev];
+    final_ = [self tex:MTLPixelFormatBGRA8Unorm w:W h:H]; check = [self tex:MTLPixelFormatBGRA8Unorm w:W h:H]; scaler = [[MPSImageBilinearScale alloc] initWithDevice:dev]; frostA = [self tex:MTLPixelFormatBGRA8Unorm w:W / 4 h:H / 4]; frostB = [self tex:MTLPixelFormatBGRA8Unorm w:W / 4 h:H / 4]; frost = [[MPSImageGaussianBlur alloc] initWithDevice:dev sigma:7]; frost.edgeMode = MPSImageEdgeModeClamp; frostOn = true; frostBusy = false;
 
     set = [NSMutableDictionary dictionaryWithDictionary:@{@"lut": @"", @"look": @1, @"lutOn": @NO, @"normal": @YES, @"gamma": @0, @"gamut": @0, @"turn": @90, @"view": @0, @"grid": @YES, @"page": @0, @"param": @"iso", @"rawFull": @NO, @"wide": @NO, @"sixty": @NO, @"noCable": @YES, @"recordFor60": @NO, @"follow": @NO, @"focusWay": @0, @"buffer": @0, @"buffer60": @8, @"bufferWait": @(WAITLINE), @"celsius": @NO, @"remote": @0}];
     for (auto &k : KNOBS) set[k.key] = @(k.def);
@@ -820,7 +920,7 @@ static NSString *const FAVS = @"Favorites";      // the first LUT folder
     if (js) { NSDictionary *d = [NSJSONSerialization JSONObjectWithData:js options:0 error:nil]; if ([d isKindOfClass:NSDictionary.class]) [set addEntriesFromDictionary:d]; }
     if (![set[@"bufferWait"] isKindOfClass:NSNumber.class]) set[@"bufferWait"] = @(WAITLINE);
     if (![set[@"buffer60"] isKindOfClass:NSNumber.class]) set[@"buffer60"] = @8;      // 133 ms: in real runs only 1 picture in 1000 came later than that
-         for (NSString *k in @[@"buffer", @"celsius", @"wide", @"sixty", @"recordFor60", @"follow", @"focusWay", @"remote"]) if (![set[k] isKindOfClass:NSNumber.class]) set[k] = @0; mail.depth = MIN((int)Mail::MOST, MAX(0, [set[@"buffer"] intValue])); if (![set[@"rawFull"] isKindOfClass:NSNumber.class]) set[@"rawFull"] = @NO; if (![set[@"noCable"] isKindOfClass:NSNumber.class]) set[@"noCable"] = @YES; freeOk = [set[@"noCable"] boolValue]; recordOk = [set[@"recordFor60"] boolValue]; if (recordOk) set[@"sixty"] = @NO;      /* never press the record button at a start */ wantKind = [set[@"wide"] boolValue] ? WIDE : [set[@"rawFull"] boolValue] ? FULLRAW : [set[@"sixty"] boolValue] ? FAST : PACKED; following = [set[@"follow"] boolValue] && wantKind == WIDE; focusWay = getenv("RAWCAM_FAKE") ? 3 : [set[@"focusWay"] intValue]; viewTurn = [set[@"turn"] intValue];
+         for (NSString *k in @[@"buffer", @"celsius", @"wide", @"sixty", @"recordFor60", @"follow", @"focusWay", @"remote"]) if (![set[k] isKindOfClass:NSNumber.class]) set[k] = @0; mail.depth = MIN((int)Mail::MOST, MAX(0, [set[@"buffer"] intValue])); if (![set[@"rawFull"] isKindOfClass:NSNumber.class]) set[@"rawFull"] = @NO; if (![set[@"noCable"] isKindOfClass:NSNumber.class]) set[@"noCable"] = @YES; freeOk = [set[@"noCable"] boolValue]; recordOk = [set[@"recordFor60"] boolValue]; if (recordOk) set[@"sixty"] = @NO;      /* never press the record button at a start */ wantKind = [set[@"wide"] boolValue] ? WIDE : [set[@"rawFull"] boolValue] ? FULLRAW : [set[@"sixty"] boolValue] ? FAST : PACKED; following = [set[@"follow"] boolValue] && wantKind == WIDE; focusWay = [set[@"focusWay"] intValue]; viewTurn = [set[@"turn"] intValue];
     curves = curveRead(set[@"curve"]); set[@"curve"] = curveSave(curves);
     set[@"view"] = @([NSProcessInfo.processInfo.environment[@"RAWCAM_VIEW"] intValue]);
     memset(&P, 0, sizeof P); P.w = W; P.h = H; int size; lut = [self readLUT:[set[@"lut"] isKindOfClass:NSString.class] ? set[@"lut"] : @"" size:&size];
@@ -839,7 +939,7 @@ static NSString *const FAVS = @"Favorites";      // the first LUT folder
     NSDictionary *env = NSProcessInfo.processInfo.environment; Class S = NSClassFromString(@"SyphonMetalServer");
     syphon = [[S alloc] initWithName:env[@"RAWCAM_NAME"] ?: @"ZV-E10 RAW" device:dev options:nil];
     say(syphon ? "OBS feed ready" : "Syphon did not start");
-    if (!self.still) { [self findLUTs]; [self buildWindow]; [self remoteStart]; }
+    if (!self.still) { [self findLUTs]; [self buildWindow]; [self remoteStart]; [self camStart]; }
     activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical reason:@"live video"];
     pic = std::thread([self] { @autoreleasepool { [self pictureLoop]; } });
     NSArray *a = NSProcessInfo.processInfo.arguments; NSUInteger i = [a indexOfObject:@"--play"];
@@ -903,13 +1003,52 @@ static bool isOff(const Knob &k, double v) { return k.none && v < k.step * .5; }
 static NSString *knobText(const Knob &k, double v) { return isOff(k, v) ? @"Off" : plain(k.fmt, (v - k.off) * k.scale); }
 static bool isNormal(const Knob &k, double v) { return fabs(v - k.def) < k.step * .5; }
 - (std::vector<int64_t>)options:(int)cam {
-    if (cam == FSTOP) return std::vector<int64_t>(std::begin(FSTOPS), std::end(FSTOPS)); if (cam == FOCUS) return {32772, 1};
-    std::lock_guard<std::mutex> l(listMu); return allowed[cam];
+    if (cam == FOCUS) return {32772, 1}; std::lock_guard<std::mutex> l(listMu); if (cam == FSTOP && !(newer && allowed[FSTOP].size() > 1)) return std::vector<int64_t>(std::begin(FSTOPS), std::end(FSTOPS)); return allowed[cam];
 }
 - (const Knob &)knob:(NSString *)key { for (auto &k : KNOBS) if ([k.key isEqual:key]) return k; return KNOBS[0]; }
 - (int)camOf:(NSString *)key { return [key isEqual:@"iso"] ? ISO : [key isEqual:@"shutter"] ? SHUTTER : [key isEqual:@"fstop"] ? FSTOP : [key isEqual:@"focus"] ? FOCUS : -1; }
 - (int64_t)camValue:(int)cam { return camWant[cam] >= 0 ? camWant[cam].load() : camNow[cam].load(); }
 - (bool)manualFocus { return [self camValue:FOCUS] == 1; }
+// ---- focus: the camera's two focus modes for movies and its Focus Area menu (areas.h)
+- (NSArray<NSString *> *)focusKinds { return @[@"CONTINUOUS AF", @"MANUAL FOCUS"]; }
+- (int)focusKind { return [self manualFocus]; }
+- (NSString *)focusWord { return @"AF-C"; }      // only on the older connection, there the camera does not tell its area
+- (NSString *)focusWords:(bool)finger {
+    if ([self manualFocus]) return @"0 is near, 100 is far"; if (!hasAreas()) return @"The camera focuses"; if (trackWait) return @"One moment,\nthe camera is busy"; if (tracking) return trackLost ? @"Lost it,\nthe camera is looking" : @"Tracking"; if (now() - trackNo < 4) return finger ? @"The camera said no,\ntap again" : @"The camera said no,\nclick again"; const int64_t a = [self areaNow];
+    return a == AREA_ZONE && zoneCan ? (finger ? @"Tap to move it,\ndouble-tap\nto track" : @"Click to move it,\ndouble-click\nto track") : isSpot(a) ? (finger ? @"Tap the picture\nto move the frame" : @"Click the picture\nto move the frame") : finger ? @"Tap a subject\nto track it" : @"Click a subject\nto track it";
+}
+- (void)focusTo:(int)k { if (camNow[FOCUS] < 0 || k == [self focusKind]) return; if (k) [self untrack]; camWant[FOCUS] = k ? 1 : 32772; }
+- (bool)areasShown { return page == 0 && [param isEqual:@"focus"] && hasAreas() && ![self manualFocus]; }
+- (int64_t)areaNow { if (camWant[AREA] >= 0) return camWant[AREA]; return areaHeld >= 0 && (tracking || now() - trackEnd < 3) ? areaHeld.load() : camNow[AREA].load(); }
+- (NSArray<NSNumber *> *)areaCodes {      // what the camera offers. With its digital zoom on it only offers the middle: then the others are there too, picking one ends the zoom
+    std::vector<int64_t> a; { std::lock_guard<std::mutex> l(listMu); for (int64_t v : allowed[AREA]) if (areaName(v)) a.push_back(v); } if (a.size() < 2) { a = {AREA_WIDE, AREA_ZONE, SPOT_L}; if (camNow[AREA] == AREA_CENTER) a = {AREA_WIDE, AREA_ZONE, AREA_CENTER, SPOT_L}; }
+    std::sort(a.begin(), a.end()); NSMutableArray *o = [NSMutableArray new]; for (int64_t v : a) [o addObject:@(v)]; return o;
+}
+- (void)area:(int64_t)a {
+    if (!hasAreas() || !areaName(a)) return; const int64_t is = tracking || now() - trackEnd < 3 ? areaHeld.load() : camNow[AREA].load(); if (a != AREA_CENTER && camNow[ZOOM] > 1000) { say("the camera's digital zoom goes to 1.0, it holds the focus in the middle"); camWant[ZOOM] = 1000; }
+    camWant[AREA] = a == is ? -1 : a; areaHeld = a; [self untrack]; spotAt = now(); if (a != is) spotSure = false;
+}
+- (int)zonePlace { return zoneWant > 0 ? zoneWant.load() : zoneNow > 0 ? zoneNow.load() : 5; }
+- (bool)zoneMoves { return zoneCan && hasAreas() && ![self manualFocus] && !tracking && !trackWait && [self areaNow] == AREA_ZONE; }
+- (void)zoneColumn:(int)c row:(int)r { const int v = std::min(2, std::max(0, r)) * 3 + std::min(2, std::max(0, c)) + 1; if ([self zoneMoves] && v != [self zonePlace]) { zoneWantAt = spotAt = now(); zoneWant = v; } }
+- (void)zoneStep:(int)k { const int at = [self zonePlace] - 1; [self zoneColumn:at % 3 + (k == 6) - (k == 4) row:at / 3 + (k == 7) - (k == 5)]; }      // 4 to 7 = left, up, right, down on the picture without a turn
+- (void)zonePull:(int)from dx:(double)x dy:(double)y turn:(int)t {      // pulled on the picture, the way from the start as you see it
+    if (from < 1 || from > 9) return; double c = t == 90 ? y : t == 270 ? -y : t == 180 ? -x : x, r = t == 90 ? -x : t == 270 ? x : t == 180 ? -y : y; if (kindNow == FAST) { c *= (double)FW / W; r *= (double)FH / H; } else r *= (double)H / rowsOf(kindNow); [self zoneColumn:(from - 1) % 3 + (int)lround(c / ZONEX) row:(from - 1) / 3 + (int)lround(r / ZONEY)];
+}
+- (void)untrack { trackSpot = -1; if (tracking || trackWait) trackOff = true; trackWait = trackLost = false; trackNo = -99; std::lock_guard<std::mutex> l(boxMu); trackBox.on = false; }      // the camera's "Tracking Cancel"
+- (void)focusOn:(double)c row:(double)r {      // 0 to 1 on the picture the camera sends. The same as a finger on the camera's screen
+    if (kindNow == FAST) { c = (FX + c * FW) / W; r = (FY + r * FH) / H; } if (!hasAreas()) { focusSpot = cameraSpot(c, r); return; }
+    std::lock_guard<std::mutex> l(boxMu); if (isSpot([self areaNow])) { spotAt = now(); focusSpot = cameraSpot(c, r); const double w = spotBox.w, h = spotBox.h; spotBox = {true, fmin(.852, fmax(.148, c)), fmin(.811, fmax(.189, r)), w, h}; return; }      // the frame jumps at once, the camera's own answer corrects it
+    if (!tracking) areaHeld = [self areaNow]; trackOff = false; trackLost = false; trackNo = -99; trackWait = true; trackAt = now(); trackSpot = cameraSpot(c, r); trackBox = {true, c, r, .05, .089};
+}
+- (NSArray *)focusFrames {      // what the camera draws on its screen: kind (0 = four corners, 1 = the tracking frame, 2 = the same, dim: the camera has not taken the click yet), left, top, width, height, 0 to 1 on the picture without a turn
+    if (!hasAreas() || [self manualFocus]) return @[]; NSMutableArray *a = [NSMutableArray new]; const int kind = kindNow; const double rows = rowsOf(kind), top = cutTop;
+    auto add = [&](int k, double x, double y, double w, double h) { double l = x - w / 2, t = y - h / 2; if (kind == FAST) { l = (l * W - FX) / FW; t = (t * H - FY) / FH; w = w * W / FW; h = h * H / FH; } else { const double z = rows / H; t = t * z - top / H; h *= z; } auto n = [](double v) { return @(round(v * 1000) / 1000); }; [a addObject:@[@(k), n(l), n(t), n(w), n(h)]]; };
+    std::lock_guard<std::mutex> l(boxMu); if (trackBox.on) add(trackWait ? 2 : 1, trackBox.x, trackBox.y, trackBox.w, trackBox.h); else if (!tracking) { const int64_t v = [self areaNow]; if (isSpot(v) && spotBox.on) add(0, spotBox.x, spotBox.y, spotBox.w, spotBox.h);
+        if (v == AREA_ZONE) { const int at = zoneCan ? [self zonePlace] - 1 : 4, col = at % 3, row = at / 3; for (int i = 0; i < 9; i++) add(0, .5 + (i % 3 + col - 2) * ZONEX, .5 + (i / 3 + row - 2) * ZONEY, .148, .182);      // nine boxes, measured on the camera's screen
+            if ([self zoneMoves]) { if (col > 0) [a addObject:@[@4, @.158, @.479, @.024, @.042]]; if (row > 0) [a addObject:@[@5, @.488, @.089, @.024, @.042]]; if (col < 2) [a addObject:@[@6, @.818, @.479, @.024, @.042]]; if (row < 2) [a addObject:@[@7, @.488, @.869, @.024, @.042]]; } } }      // its arrows, where it can still go
+    return a;
+}
 - (bool)tall { return screen.turn % 180 != 0; }
 - (NSArray<NSString *> *)knobsOf:(int)g { NSMutableArray *a = [NSMutableArray new]; for (auto &k : KNOBS) if (k.group == g) [a addObject:k.key]; return a; }
 - (NSArray<NSString *> *)pageModes:(int)p { return p == 0 ? @[@"iso", @"shutter", @"fstop", @"kelvin", @"focus"] : p == 1 ? @[@"g0", @"g1", @"g2", @"g3", @"g4"] : p == 2 ? (editing == 1 ? @[@"done", @"newFolder", @"file", @"resetPlan"] : editing == 2 ? ([editId isEqual:FAVS] || [editId isEqual:BIN] ? @[@"back"] : @[@"back", @"rename", @"move", @"drop"]) : @[@"lutOn", @"mine", @"editLuts", @"base"]) : p == 3 ? @[@"save", @"reset"] : @[@"edit", @"record", @"delay", @"report", @"files"]; }
@@ -917,7 +1056,7 @@ static bool isNormal(const Knob &k, double v) { return fabs(v - k.def) < k.step 
 - (void)buildWindow {
     bool test = NSProcessInfo.processInfo.environment[@"RAWCAM_TEST"] != nil; __weak App *me = self; NSRect f0 = NSMakeRect(0, 0, 1040, 900);
     win = [[NSWindow alloc] initWithContentRect:f0 styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView backing:NSBackingStoreBuffered defer:NO];
-    win.title = @"RawCam"; if (getenv("RAWCAM_FRAMES")) { win.alphaValue = 0; win.ignoresMouseEvents = YES; } win.titleVisibility = NSWindowTitleHidden; win.titlebarAppearsTransparent = YES; win.releasedWhenClosed = NO; win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua]; win.backgroundColor = rgb(0x1B1816); win.contentMinSize = NSMakeSize(PANELMIN + FEEDMIN, 600);
+    win.title = @"RawCam"; if (getenv("RAWCAM_FRAMES")) { win.alphaValue = 0; win.ignoresMouseEvents = YES; } win.titleVisibility = NSWindowTitleHidden; win.titlebarAppearsTransparent = YES; win.releasedWhenClosed = NO; win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua]; win.backgroundColor = rgb(0x1B1816); win.contentMinSize = NSMakeSize(340, 200);
     root = [[Board alloc] initWithFrame:f0]; root.fill = rgb(0x1B1816); win.contentView = root;
 
     screen = [Screen new]; screen.wantsLayer = YES;
@@ -926,18 +1065,21 @@ static bool isNormal(const Knob &k, double v) { return fabs(v - k.def) < k.step 
     shade = [[Shade alloc] initWithFrame:NSZeroRect]; [root addSubview:shade]; head = [self labelIn:root]; headSub = [self labelIn:root]; head.alignment = headSub.alignment = NSTextAlignmentCenter; head.font = [NSFont systemFontOfSize:16 weight:NSFontWeightSemibold]; headSub.font = [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightRegular]; headSub.textColor = white(.8); head.stringValue = @"ZV-E10";
     eyeBtn = [Tap look:T_ROUND icon:@"eye" title:@"What this window shows" act:^{ [me viewMenu]; }]; gridBtn = [Tap look:T_ROUND icon:@"thirds" title:@"Grid lines (only in this window)" act:^{ [me gridSwitch]; }]; gridBtn.on = screen.grid;
     turnBtn = [Tap look:T_ROUND icon:@"rotate" title:@"Turn the picture in this window a quarter to the left" act:^{ [me quarterLeft]; }];
-    photoBtn = [Tap look:T_ROUND icon:@"photo" title:@"Save a photo" act:^{ [me takePhoto:nil]; }]; panelBtn = [Tap look:T_ROUND icon:@"sliders" title:@"Hide or show the controls" act:^{ [me panelSwitch]; }];
-    shape = [[Segments alloc] initWithTitles:@[@"9:16", @"16:9"]]; shape.back = rgb(0x141210, .55); shape.toolTip = @"Shape of the picture in this window. Each one keeps its own window size."; shape.index = [self tall] ? 0 : 1; shape.picked = ^(NSInteger i) { [me setTurn:i ? 0 : 90]; };
-    followBtn = [Tap look:T_ROUND icon:@"follow" title:@"Follow me: the picture moves with you. The first time it stands still for about 2 seconds" act:^{ [me followSwitch]; }]; followBtn.on = following; screen.clicked = ^bool(double x, double y) { return [me focusAtX:x y:y]; };
-    remoteBtn = [Tap look:T_ROUND icon:@"devices" title:@"RawCam on your iPad and iPhone" act:^{ App *s = me; [s showRemote:!s->remoteCard || s->remoteCard.hidden]; }]; for (Tap *t in @[eyeBtn, gridBtn, turnBtn, photoBtn, panelBtn, followBtn, remoteBtn]) { t.glass = YES; [root addSubview:t]; } [root addSubview:shape]; gauge = [Gauge new]; gauge.tapped = ^{ App *s = me; if (!s) return; s->set[@"celsius"] = @(![s->set[@"celsius"] boolValue]); [s saveSoon]; [s drawGauge]; }; [root addSubview:gauge]; [screen addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect owner:self userInfo:nil]];
+    photoBtn = [Tap look:T_ROUND icon:@"photo" title:@"Save a photo" act:^{ [me takePhoto:nil]; }]; panelBtn = [Tap look:T_ROUND icon:@"sliders" title:@"Hide or show the controls. In a small window: live picture or controls" act:^{ [me panelSwitch]; }];
+    shape = [[Segments alloc] initWithTitles:@[@"9:16", @"16:9"]]; shape.back = rgb(0x141210, .55); shape.toolTip = @"Shape of the picture in this window. Each one keeps its own window size."; shape.index = [self tall] ? 0 : 1; shape.picked = ^(NSInteger i) { App *s = me; [s setTurn:i ? 0 : s->tallTurn.load()]; };
+    followBtn = [Tap look:T_ROUND icon:@"follow" title:@"Follow me: the picture moves with you. The first time it stands still for about 2 seconds" act:^{ [me followSwitch]; }]; followBtn.on = following; screen.clicked = ^bool(double x, double y, bool twice) { App *s = me; if (!s || ![s focusAtX:x y:y turn:s->screen.turn reach:.035 twice:twice]) return false; [s drawFrames]; return !hasAreas(); }; screen.scrolled = ^(NSEvent *e) { [me fingers:e]; }; screen.pulled = ^bool(double dx, double dy, bool first) { App *s = me; static int from; if (!s || !s->visible) return false; if (first) from = s->page == 0 && [s->param isEqual:@"focus"] && [s zoneMoves] ? [s zonePlace] : 0; if (!from) return false; const int had = [s zonePlace]; [s zonePull:from dx:dx dy:dy turn:s->screen.turn]; if ([s zonePlace] != had) { tock(); [s drawFrames]; } return true; };      // the camera's own frame jumps there. A ring only where the camera does not tell its frame
+    remoteBtn = [Tap look:T_ROUND icon:@"devices" title:@"RawCam on your iPad and iPhone" act:^{ App *s = me; [s showRemote:!s->remoteCard || s->remoteCard.hidden]; }]; camBtn = [Tap look:T_ROUND icon:@"call" title:@"RawCam as a camera in FaceTime and other apps" act:^{ App *s = me; [s showCam:!s->camCard || s->camCard.hidden]; }]; for (Tap *t in @[eyeBtn, gridBtn, panelBtn, followBtn]) { t.glass = YES; [root addSubview:t]; } [root addSubview:shape];
+    dock = [[Dock alloc] initWithTaps:@[camBtn, remoteBtn, turnBtn, photoBtn, panelBtn] names:@[@"FaceTime", @"iPad, iPhone", @"Turn", @"Photo", @"Controls"] narrow:@[@"FaceTime", @"iPad", @"Turn", @"Photo", @"Controls"] dots:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, 2)]]; dock.moved = ^(double l, double o) { App *s = me; if (s) [s headUnder:l open:o]; }; [root addSubview:dock]; [dock device:dev queue:q]; dock.picture = frostB;
+    dock.map = ^GlassMap { App *s = me; GlassMap g = {}; if (!s) return g; NSView *d = s->dock; const NSRect r = [s->screen picRect]; auto uv = [&](double x, double y, double *u, double *v) { const NSPoint p = [s->screen convertPoint:NSMakePoint(x, y) fromView:d]; const double a = (p.x - r.origin.x) / r.size.width, b = 1 - (p.y - r.origin.y) / r.size.height; const int t = s->screen.turn; *u = t == 90 ? b : t == 180 ? 1 - a : t == 270 ? 1 - b : a; *v = t == 90 ? 1 - a : t == 180 ? 1 - b : t == 270 ? a : b; };
+        double u0, v0, u1, v1, u2, v2; uv(0, 0, &u0, &v0); uv(1, 0, &u1, &v1); uv(0, 1, &u2, &v2); g.x[0] = u1 - u0; g.x[1] = u2 - u0; g.x[2] = u0; g.y[0] = v1 - v0; g.y[1] = v2 - v0; g.y[2] = v0; return g; }; gauge = [Gauge new]; gauge.tapped = ^{ App *s = me; if (!s) return; s->set[@"celsius"] = @(![s->set[@"celsius"] boolValue]); [s saveSoon]; [s drawGauge]; }; [root addSubview:gauge]; cancelBtn = [Tap look:T_PILL icon:@"untrack" title:@"Tracking Cancel" act:^{ App *s = me; if (!s) return; [s untrack]; [s drawFrames]; }]; cancelBtn.glass = YES; cancelBtn.hidden = YES; cancelBtn.identifier = @"cancelTracking"; [root addSubview:cancelBtn]; [screen addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect owner:self userInfo:nil]];
 
-    panel = [Board new]; panel.wantsLayer = YES; panel.layer.masksToBounds = YES; glassy = [CAGradientLayer layer]; glassy.colors = @[(id)rgb(0x35302A).CGColor, (id)rgb(0x2B2622).CGColor]; glassy.startPoint = CGPointMake(.2, 0); glassy.endPoint = CGPointMake(.8, 1); [panel.layer insertSublayer:glassy atIndex:0]; [root addSubview:panel];
+    panel = [Board new]; panel.wantsLayer = YES; panel.layer.masksToBounds = YES; glassy = [CAGradientLayer layer]; glassy.colors = @[(id)rgb(0x35302A).CGColor, (id)rgb(0x2B2622).CGColor]; glassy.startPoint = CGPointMake(.2, 0); glassy.endPoint = CGPointMake(.8, 1); [panel.layer insertSublayer:glassy atIndex:0]; [root addSubview:panel]; [root addSubview:panelBtn positioned:NSWindowAbove relativeTo:panel];      // it lies on the controls when only they are shown
     wheel = [Wheel new]; [panel addSubview:wheel]; wheel.moved = ^(double p, bool done) { [me dialled:p done:done]; }; rollK = 1; wheel.rolling = ^(double k) { App *s = me; if (s) { s->rollK = k; [s drawNumber]; } };
     panel.scrolled = ^(NSEvent *e) { App *s = me; if (s && !s->wheel.hidden) [s->wheel scrollWheel:e]; };
     tabs = [[Tabs alloc] initWithIcons:@[@"camera", @"sliders", @"half", @"star", @"code"] names:@[@"Camera", @"Picture", @"LUT", @"Looks", @"Developer"]]; tabs.picked = ^(NSInteger i) { [me showPage:(int)i param:nil]; }; [panel addSubview:tabs]; pageName = [self label]; pageState = [self label];
     eyebrow = [self label]; number = [self label]; state = [self label]; numbers = [self label]; numbers.maximumNumberOfLines = 0; numbers.lineBreakMode = NSLineBreakByClipping; numbers.font = [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightRegular]; numbers.textColor = white(.66);
     minus = [Tap look:T_ROUND icon:@"minus" title:@"Less" act:^{ [me step:-1]; }]; plus = [Tap look:T_ROUND icon:@"plus" title:@"More" act:^{ [me step:1]; }];
-    reel = [Reel new]; reel.fling = 4; reel.moved = ^(double p, bool done) { App *s = me; if (s && [s camOf:s->param] != FOCUS) [s stripped:p done:done]; }; [panel addSubview:reel positioned:NSWindowAbove relativeTo:wheel]; [reel addSubview:eyebrow]; [reel addSubview:state]; reel.above = eyebrow; reel.below = state; rule = [NSView new]; rule.wantsLayer = YES; rule.layer.backgroundColor = white(.24).CGColor; rule.layer.cornerRadius = 1; [panel addSubview:rule]; strip = [Strip new]; strip.moved = ^(double p, bool done) { [me stripped:p done:done]; }; folderStrip = [Strip new]; folderStrip.big = 15; folderStrip.small = 12; folderStrip.moved = ^(double p, bool done) { [me folderMoved:p done:done]; };
+    reel = [Reel new]; reel.fling = 4; reel.moved = ^(double p, bool done) { App *s = me; if (s && [s camOf:s->param] != FOCUS) [s stripped:p done:done]; }; [panel addSubview:reel positioned:NSWindowAbove relativeTo:wheel]; areas = [AreaList new]; areas.hidden = YES; areas.picked = ^(int64_t a) { App *s = me; if (!s) return; [s area:a]; s->touched = now(); [s drawNumber]; [s drawFrames]; }; [panel addSubview:areas positioned:NSWindowAbove relativeTo:wheel]; [reel addSubview:eyebrow]; [reel addSubview:state]; reel.above = eyebrow; reel.below = state; rule = [NSView new]; rule.wantsLayer = YES; rule.layer.backgroundColor = white(.24).CGColor; rule.layer.cornerRadius = 1; [panel addSubview:rule]; strip = [Strip new]; strip.moved = ^(double p, bool done) { [me stripped:p done:done]; }; folderStrip = [Strip new]; folderStrip.big = 15; folderStrip.small = 12; folderStrip.moved = ^(double p, bool done) { [me folderMoved:p done:done]; };
     strength = [self slide:@"look"]; strength.def = [self mineLook]; for (NSView *v in @[minus, plus, strip, folderStrip, strength]) [panel addSubview:v];
 
     // the big round buttons: four in a row, the same place on every page
@@ -968,7 +1110,7 @@ static bool isNormal(const Knob &k, double v) { return fabs(v - k.def) < k.step 
 - (NSTextField *)labelIn:(NSView *)v { NSTextField *t = [NSTextField labelWithString:@""]; t.textColor = white(1); t.lineBreakMode = NSLineBreakByTruncatingTail; [v addSubview:t]; return t; }
 - (void)mouseEntered:(NSEvent *)e { [self buttons:1]; }
 - (void)mouseExited:(NSEvent *)e { if (![self testing]) [self buttons:0]; }
-- (void)buttons:(CGFloat)a { [NSAnimationContext runAnimationGroup:^(NSAnimationContext *c) { c.duration = a ? .15 : .5; for (NSView *v in @[self->eyeBtn, self->gridBtn, self->followBtn, self->turnBtn, self->remoteBtn, self->photoBtn, self->panelBtn, self->shape, self->gauge]) v.animator.alphaValue = a || (v == self->panelBtn && self->panel.hidden) || (v == self->gauge && self->gauge.heat) ? 1 : 0; }]; }
+- (void)buttons:(CGFloat)a { if (a) frostOn = true; [NSAnimationContext runAnimationGroup:^(NSAnimationContext *c) { c.duration = a ? .15 : .5; for (NSView *v in @[self->eyeBtn, self->gridBtn, self->followBtn, self->dock, self->shape, self->gauge]) v.animator.alphaValue = a || (v == self->dock && self->shared.way != BESIDE) || (v == self->gauge && self->gauge.heat) ? 1 : 0; }]; }
 // Small glass pill at the bottom of the picture: camera body, battery, how long it runs. White = fine, amber = warm, red = too hot (limits of the
 // plugin: body 50 / 60, battery 45 / 55 degrees C). Goes away with the other buttons, but stays when something is warm.
 - (void)drawGauge {
@@ -988,49 +1130,56 @@ static bool isNormal(const Knob &k, double v) { return fabs(v - k.def) < k.step 
 - (NSString *)frameName { return [self tall] ? @"RawCam5 tall" : @"RawCam5 wide"; }
 - (bool)keepsFrames { static bool t = NSProcessInfo.processInfo.environment[@"RAWCAM_FRAMES"] != nil; return t || ![self testing]; }      // RAWCAM_FRAMES = a test that uses the saved window sizes too
 - (bool)testing { static bool t = NSProcessInfo.processInfo.environment[@"RAWCAM_TEST"] != nil; return t; }
+- (double)shapeNow { return [self tall] ? (double)H / W : (double)W / H; }
+- (NSRect)visible { return (win.screen ?: NSScreen.mainScreen).visibleFrame; }
+- (bool)fullScreen { return (win.styleMask & NSWindowStyleMaskFullScreen) != 0; }
+- (NSRect)onScreen:(NSRect)r {      // never bigger than the screen, never over its edge
+    const NSRect v = [self visible]; r.size.width = fmin(round(r.size.width), v.size.width); r.size.height = fmin(round(r.size.height), v.size.height); if ([self testing] && ![self keepsFrames]) return r;
+    r.origin.x = fmin(NSMaxX(v) - r.size.width, fmax(NSMinX(v), r.origin.x)); r.origin.y = fmin(NSMaxY(v) - r.size.height, fmax(NSMinY(v), r.origin.y)); return r;
+}
 - (void)placeWindow:(BOOL)glide {
-    NSRect vis = (win.screen ?: NSScreen.mainScreen).visibleFrame, old = win.frame, r; double pw = [self panelWide];
-    const double a = [self tall] ? (double)H / W : (double)W / H; if ([set[@"panelOff"] boolValue]) pw = 0; double x, y, w, h; NSString *s = [self keepsFrames] ? [NSUserDefaults.standardUserDefaults stringForKey:[@"NSWindow Frame " stringByAppendingString:[self frameName]]] : nil;
-    if (s && sscanf(s.UTF8String, "%lf %lf %lf %lf", &x, &y, &w, &h) == 4 && h > 300) {      // the size it had the last time, always in the shape of the picture
-        if ((w - pw) / a > h * .75) h = fmin(h, (w - pw) / a);      // it was saved with empty bars: take the bars off, do not grow
-        h = fmin(fmax(h, fmax(600, FEEDMIN / a)), fmin(vis.size.height, (vis.size.width - pw) / a)); r.size = NSMakeSize(round(h * a) + pw, round(h)); r.origin = NSMakePoint(fmin(NSMaxX(vis) - r.size.width, fmax(NSMinX(vis), x)), fmin(NSMaxY(vis) - r.size.height, fmax(NSMinY(vis), y))); [win setFrame:r display:YES animate:glide]; return;
-    }
+    if ([self fullScreen]) return; NSRect vis = [self visible], old = win.frame, r; const double pw = [set[@"panelOff"] boolValue] ? 0 : [self panelWide], a = [self shapeNow]; double x, y, w, h; NSString *s = [self keepsFrames] ? [NSUserDefaults.standardUserDefaults stringForKey:[@"NSWindow Frame " stringByAppendingString:[self frameName]]] : nil;
+    if (s && sscanf(s.UTF8String, "%lf %lf %lf %lf", &x, &y, &w, &h) == 4 && w >= 340 && h >= 200) { [win setFrame:[self onScreen:NSMakeRect(x, y, w, h)] display:YES animate:glide]; return; }      // exactly the size you gave it the last time
     r.size.height = [self tall] ? fmin(vis.size.height - 16, 1080) : fmin(vis.size.height - 16, 660); if (r.size.height * a + pw > vis.size.width - 20) r.size.height = floor((vis.size.width - 20 - pw) / a); r.size.width = floor(r.size.height * a) + pw;
-    NSPoint c = glide ? NSMakePoint(NSMidX(old), NSMidY(old)) : NSMakePoint(NSMidX(vis), NSMidY(vis)); r.origin.x = fmin(NSMaxX(vis) - r.size.width, fmax(vis.origin.x, floor(c.x - r.size.width / 2))); r.origin.y = fmin(NSMaxY(vis) - r.size.height, fmax(vis.origin.y, floor(c.y - r.size.height / 2)));
+    NSPoint c = glide ? NSMakePoint(NSMidX(old), NSMidY(old)) : NSMakePoint(NSMidX(vis), NSMidY(vis)); r.origin = NSMakePoint(floor(c.x - r.size.width / 2), floor(c.y - r.size.height / 2)); r = [self onScreen:r];
     if ([self testing] && glide) r.origin = old.origin; [win setFrame:r display:YES animate:glide && [self keepsFrames]];
 }
-- (void)keepFrame { if ([self keepsFrames] && !(win.styleMask & NSWindowStyleMaskFullScreen)) [win saveFrameUsingName:[self frameName]]; }
-// The window keeps the shape of the picture, so there are no empty bars. What leads (width, height or both) is settled when the pull begins, so nothing jumps
-- (void)windowWillStartLiveResize:(NSNotification *)n {
-    NSEvent *e = NSApp.currentEvent; NSPoint m = e.window == win ? [win convertPointToScreen:e.locationInWindow] : NSEvent.mouseLocation; pullFrom = win.frame; pullX = m.x < NSMinX(pullFrom) + 12 ? -1 : m.x > NSMaxX(pullFrom) - 12 ? 1 : 0; pullY = m.y < NSMinY(pullFrom) + 12 ? -1 : m.y > NSMaxY(pullFrom) - 12 ? 1 : 0;
-    const double a = [self tall] ? (double)H / W : (double)W / H; pullPanel = [set[@"panelOff"] boolValue] ? 0 : panel.frame.size.width; pullSpare = pullFrom.size.width - pullFrom.size.height * a - pullPanel;      // spare = the border was moved before: that fades away while pulling
+- (void)card:(NSView *)v wide:(double)w high:(double)h {      // a card on the picture; when the picture is too small for it, in the middle of the window and as small as needed
+    const NSSize r = root.bounds.size, f = screen.frame.size; const bool on = f.width >= w + 16 && f.height >= h + 16; const NSSize u = on ? f : r; const double k = fmin(1, fmin((u.width - 16) / w, (u.height - 16) / h)); fit(v, (u.width - w * k) / 2, (u.height - h * k) / 2, w, h, k);
 }
-- (NSSize)windowWillResize:(NSWindow *)w toSize:(NSSize)n { return turning || !win.inLiveResize || (win.styleMask & NSWindowStyleMaskFullScreen) ? n : [self shaped:n]; }      // macOS also asks here when the app itself sets a size: leave that alone
-- (NSSize)shaped:(NSSize)n {
-    const double a = [self tall] ? (double)H / W : (double)W / H, h0 = pullFrom.size.height; const NSRect vis = [self testing] ? NSMakeRect(-1e5, -1e5, 2e5, 2e5) : (win.screen ?: NSScreen.mainScreen).visibleFrame;
-    auto fit = [&](double sp) { return self->pullX && !self->pullY ? (n.width - self->pullPanel - sp) / a : self->pullY && !self->pullX ? n.height : (a * (n.width - self->pullPanel - sp) + n.height) / (a * a + 1); };      // a corner: the size that lies closest to the mouse
-    double sp = pullSpare, hh = fit(sp); sp *= fmax(0, 1 - fabs(hh - h0) / 200); hh = fit(sp);
-    const double mw = pullX < 0 ? NSMaxX(pullFrom) - NSMinX(vis) : NSMaxX(vis) - NSMinX(pullFrom), mh = pullY > 0 ? NSMaxY(vis) - NSMinY(pullFrom) : NSMaxY(pullFrom) - NSMinY(vis);      // not over the edge of the screen
-    hh = fmin(hh, fmin(fmax(mh, h0), fmax(mw, pullFrom.size.width) / a - (pullPanel + sp) / a)); hh = fmax(hh, fmax(600, FEEDMIN / a)); return NSMakeSize(round(hh * a + sp) + pullPanel, round(hh));
+- (void)keepFrame { if ([self keepsFrames] && ![self fullScreen]) [win saveFrameUsingName:[self frameName]]; }
+// The window can have any size, like every other Mac window. A narrow or low window: the controls get smaller, never more than half of the window. A very small one: the picture or the controls, one of them
+- (Share)share:(NSSize)s {
+    if ([set[@"panelOff"] boolValue]) return {}; Share b{BESIDE}; b.k = fmin(1, s.height / PANELLOW); b.pw = round(fmin([self panelWide] * b.k, fmin(s.width - FEEDMIN, fmax(PANELMIN * SMALLEST, s.width / 2)))); b.k = fmin(b.k, b.pw / PANELMIN); if (b.k >= SMALLEST - .001) return b;
+    if (![set[@"small"] intValue]) return {}; Share o{ONLY, s.width}; o.k = fmin(1, fmin(s.height / PANELLOW, s.width / PANELMIN)); return o;
+}
+- (void)fitWindow:(id)x {      // no empty bars: the window takes the shape of the picture
+    if ([self fullScreen]) return; NSRect f = win.frame; const NSRect v = [self visible]; const double a = [self shapeNow], top = NSMaxY(f); const Share s = shared; double h = f.size.height;
+    const double pw = s.way == BESIDE ? s.pw : 0; h = fmin(h, (v.size.width - pw) / a); if (h * a < FEEDMIN) h = FEEDMIN / a; f.size = NSMakeSize(h * a + pw, h);
+    f.origin.y = top - f.size.height; [win setFrame:[self onScreen:f] display:YES animate:[self keepsFrames]]; [self keepFrame];
 }
 - (void)windowDidEndLiveResize:(NSNotification *)n { if (!turning) [self keepFrame]; }
 - (void)windowDidMove:(NSNotification *)n { if (!turning && !win.inLiveResize) [self keepFrame]; }
-- (void)windowDidResize:(NSNotification *)n { [self arrange]; }
+- (void)windowDidResize:(NSNotification *)n { [self arrange]; if (!turning && !win.inLiveResize && visible) [self keepFrame]; }      // also when macOS puts it on a half or a quarter of the screen
 - (void)setTurn:(int)t {
-    bool was = [self tall]; if ((t % 180 != 0) == was && t % 180 == screen.turn % 180 && t == screen.turn) return; if ((t % 180 != 0) != was) [self keepFrame]; set[@"turn"] = @(t); screen.turn = t; viewTurn = t; finder.forget(); [screen setNeedsLayout:YES]; shape.index = [self tall] ? 0 : 1; if ([self tall] != was) { turning = true; [self placeWindow:YES]; turning = false; } [self arrange]; [self saveSoon];
+    bool was = [self tall]; if ((t % 180 != 0) == was && t % 180 == screen.turn % 180 && t == screen.turn) return; if ((t % 180 != 0) != was) [self keepFrame]; set[@"turn"] = @(t); screen.turn = t; viewTurn = t; if (t % 180) { tallTurn = t; set[@"turnTall"] = @(t); } finder.forget(); [screen setNeedsLayout:YES]; shape.index = [self tall] ? 0 : 1; if ([self tall] != was) { turning = true; [self placeWindow:YES]; turning = false; } [self arrange]; [self saveSoon];
 }
 - (NSString *)wideKey { return [self tall] ? @"panelTall" : @"panelWide"; }
 - (double)panelWide { double v = [set[[self wideKey]] doubleValue]; return v < PANELMIN ? PANEL : v; }
 - (void)panelTo:(double)w { bool off = w < 250; if (!off) set[[self wideKey]] = @(round(fmax(PANELMIN, w))); if (off != [set[@"panelOff"] boolValue]) { set[@"panelOff"] = @(off); tock(); } [self arrange]; [self saveSoon]; }
-- (void)panelSwitch {      // the picture keeps its size, the window gets smaller or bigger
-    bool off = ![set[@"panelOff"] boolValue]; set[@"panelOff"] = @(off); NSRect f = win.frame; if (!(win.styleMask & NSWindowStyleMaskFullScreen)) { f.size.width = off ? screen.frame.size.width : f.size.width + [self panelWide]; [win setFrame:f display:YES animate:NO]; [self keepFrame]; } [self arrange]; [self saveSoon];
+- (void)panelSwitch {      // the picture keeps its size, the window gets smaller or bigger. In a very small window: picture or controls, the window stays
+    const bool off = [set[@"panelOff"] boolValue]; NSRect f = win.frame; const double top = NSMaxY(f);
+    if (!off && shared.way != BESIDE) { set[@"small"] = @(shared.way == ALONE); [self arrange]; [self saveSoon]; return; }
+    if (off && f.size.height < PANELLOW * SMALLEST && ![self fullScreen]) { set[@"panelOff"] = @NO; set[@"small"] = @1; [self arrange]; [self saveSoon]; return; }
+    if (!off) f.size.width -= shared.pw; else { f.size.width = fmax(f.size.width, [self panelWide]) + [self panelWide]; f.size.height = fmax(f.size.height, PANELLOW * .8); }
+    set[@"panelOff"] = @(!off); if (![self fullScreen]) { f.origin.y = top - f.size.height; turning = true; [win setFrame:[self onScreen:f] display:YES animate:NO]; turning = false; [self keepFrame]; } [self arrange]; [self saveSoon];
 }
-- (void)gripped:(double)dx start:(bool)start { if (start) { gripFrom = panel.hidden ? 0 : panel.frame.size.width; return; } [self panelTo:gripFrom - dx]; }
+- (void)gripped:(double)dx start:(bool)start { if (start) { gripFrom = panel.hidden ? 0 : shared.pw / shared.k; return; } [self panelTo:gripFrom - dx / shared.k]; }
 
 - (void)showPage:(int)p param:(NSString *)key {
     if (p < 0) p = page; bool newPage = p != page; if (editing) { [self nameDone:YES]; editing = 0; editHint.hidden = YES; } if (camTimer) [camTimer fire]; if (p == 0 && key && [[self pageModes:0] containsObject:key]) param = key; page = p; tabs.index = p; set[@"page"] = @(p); set[@"param"] = param; [self saveSoon];
     NSArray *mine = [self pageModes:p]; for (NSString *k in modes) modes[k].hidden = ![mine containsObject:k];
-    if (p == 0) for (NSString *k in mine) modes[k].on = [k isEqual:param]; reel.hidden = p != 0; number.hidden = YES; strip.hidden = p != 0 || ![param isEqual:@"focus"]; rule.hidden = p != 0 || !strip.hidden; folderStrip.hidden = strength.hidden = p != 2; list.hidden = p == 0; numbers.hidden = quality.hidden = qualityName.hidden = qualityNote.hidden = freeSwitch.hidden = freeName.hidden = line.hidden = lineNote.hidden = p != 4; if (p != 1) { ppOpen = false; [self peeks]; }
+    if (p == 0) for (NSString *k in mine) modes[k].on = [k isEqual:param]; reel.hidden = areas.hidden = p != 0; number.hidden = YES; strip.hidden = p != 0 || ![param isEqual:@"focus"]; rule.hidden = p != 0 || !strip.hidden; folderStrip.hidden = strength.hidden = p != 2; list.hidden = p == 0; numbers.hidden = quality.hidden = qualityName.hidden = qualityNote.hidden = freeSwitch.hidden = freeName.hidden = line.hidden = lineNote.hidden = p != 4; if (p != 1) { ppOpen = false; [self peeks]; }
     if (newPage) rollK = p ? 1 : 0; if (p == 0) [self loadParam]; else { wheel.hidden = minus.hidden = plus.hidden = YES; [self arrange]; if (p == 1) [self showGroup:group]; if (p == 2) [self followLUT]; if (p == 3) [self fillLooks]; if (p == 4) [self fillAdjusters]; }
     [self pageTitle]; if (p == 0 && newPage) [wheel rollIn];
 }
@@ -1128,18 +1277,19 @@ static NSArray<NSString *> *const GAMMAS = @[@"Normal", @"Cine1", @"Cine2", @"S-
     Tap *t = [Tap look:T_ROW icon:@"plus" title:@"New slider" act:^{ [me editCode:nil]; App *s = me; if (s) [s->codeBox addSlider]; }]; t.identifier = @"new"; [b addSubview:t]; list.documentView = b; [self arrange];
 }
 - (void)arrange {
-    if (!panel || page < 0) return; const CGFloat W0 = root.bounds.size.width, H0 = root.bounds.size.height, pad = 24; bool off = [set[@"panelOff"] boolValue]; const CGFloat pw = off ? 0 : fmin([self panelWide], W0 - FEEDMIN), fw = W0 - pw;
-    screen.frame = shade.frame = NSMakeRect(0, 0, fw, H0); panel.hidden = off; panelBtn.on = !off; grip.frame = off ? NSMakeRect(fw - 14, H0 / 2 - 60, 14, 120) : NSMakeRect(fw - 7, 0, 14, H0);
-    panelBtn.frame = NSMakeRect(fw - 16 - 40, 14, 40, 40); photoBtn.frame = NSMakeRect(fw - 16 - 86, 14, 40, 40); turnBtn.frame = NSMakeRect(fw - 16 - 132, 14, 40, 40); remoteBtn.frame = NSMakeRect(fw - 16 - 178, 14, 40, 40); [self placeRemote]; gridBtn.frame = NSMakeRect(fw - 16 - 40, H0 - 54, 40, 40); eyeBtn.frame = NSMakeRect(fw - 16 - 86, H0 - 54, 40, 40); followBtn.frame = NSMakeRect(fw - 16 - 132, H0 - 54, 40, 40); [shape setFrameOrigin:NSMakePoint(16, H0 - 52)];
-    [self placeHead]; [self placeGauge]; if (off) return;
-    panel.frame = NSMakeRect(fw, 0, pw, H0); const CGFloat Wp = pw, Hp = H0; [CATransaction begin]; [CATransaction setDisableActions:YES]; glassy.frame = CGRectMake(0, 0, Wp, Hp); [CATransaction commit];
-    [tabs setFrameOrigin:NSMakePoint(floor((Wp - tabs.frame.size.width) / 2), 16)]; pageName.frame = NSMakeRect(pad, 84, Wp - 2 * pad, 20); pageState.frame = NSMakeRect(pad, 104, Wp - 2 * pad, 32);
+    if (!panel || page < 0) return; const CGFloat W0 = root.bounds.size.width, H0 = root.bounds.size.height, pad = 24; shared = [self share:root.bounds.size]; const bool off = shared.way == ALONE, only = shared.way == ONLY; const CGFloat fw = only ? W0 : W0 - shared.pw;      // the room for the picture
+    if (screen.hidden != only) { for (NSView *v in @[screen, shade, eyeBtn, gridBtn, followBtn, dock, shape]) v.hidden = only; } panelBtn.hidden = !only;      // only the controls: this one button goes back to the picture
+    screen.frame = shade.frame = NSMakeRect(0, 0, fw, H0); panel.hidden = off; panelBtn.on = !off; grip.hidden = off && ![set[@"panelOff"] boolValue]; grip.frame = off ? NSMakeRect(fw - 14, H0 / 2 - 60, 14, 120) : NSMakeRect(fw - 7, 0, 14, H0);
+    [dock rightAt:fw - 14 top:getenv("RAWCAM_DOCKY") ? atof(getenv("RAWCAM_DOCKY")) : 12 room:fw - 14 - 80]; frostOn = true; [self placeRemote]; [self drawCam]; gridBtn.frame = NSMakeRect(fw - 16 - 40, H0 - 54, 40, 40); eyeBtn.frame = NSMakeRect(fw - 16 - 86, H0 - 54, 40, 40); followBtn.frame = NSMakeRect(fw - 16 - 132, H0 - 54, 40, 40); [shape setFrameOrigin:NSMakePoint(16, H0 - 52)];
+    [self placeHead]; [self placeGauge]; [self placeMeter]; if (only) { head.hidden = headSub.hidden = gauge.hidden = meter.hidden = grip.hidden = YES; panelBtn.frame = NSMakeRect(W0 - 42, 14 * shared.k + 1, 34, 34); } if (off) return;
+    const CGFloat Wp = round(shared.pw / shared.k), Hp = round(H0 / shared.k); fit(panel, only ? 0 : fw, 0, Wp, Hp, shared.k); [CATransaction begin]; [CATransaction setDisableActions:YES]; glassy.frame = CGRectMake(0, 0, Wp, Hp); [CATransaction commit];
+    [tabs setFrameOrigin:NSMakePoint(only ? floor(fmin((Wp - tabs.frame.size.width) / 2, (W0 - 48) / shared.k - tabs.frame.size.width)) : floor((Wp - tabs.frame.size.width) / 2), 16)]; pageName.frame = NSMakeRect(pad, 84, Wp - 2 * pad, 20); pageState.frame = NSMakeRect(pad, 104, Wp - 2 * pad, 32);
     // ring buttons in one row at the bottom
     NSArray *ms = [self pageModes:page]; const NSInteger col = ms.count > 5 ? 3 : MAX((NSInteger)4, (NSInteger)ms.count); const CGFloat cw = floor((Wp - 24) / col), ch = 102; NSInteger rows = (ms.count + col - 1) / col; CGFloat top = Hp - 14 - rows * ch; for (NSUInteger i = 0; i < ms.count; i++) modes[ms[i]].frame = NSMakeRect(12 + (i % col) * cw, top + (i / col) * ch, cw, ch);
     // the wheel: 73 % of the window height is always filled by the ring, in 9:16 and in 16:9; in the tall window the circle is bigger, and ticks and rim grow with it
     const CGFloat sy = top - 56, cy = (142 + top - 116) / 2, half = Hp * .364, show = fmin(half * .554, Wp * .385), R = (half * half + show * show) / (2 * show), air = ceil(R * .46); wheel.show = show; wheel.radius = R; wheel.frame = NSMakeRect(Wp - show - air, cy - R - air, show + air, 2 * (R + air)); wheel.needsLayout = YES;
     double dy = sy + 24 - cy, in = fabs(dy) < R + 14 ? fmax(0, sqrt((R + 14) * (R + 14) - dy * dy) - (R - show)) : 0; strip.frame = NSMakeRect(pad, sy, Wp - pad - 10 - in, 46);
-    CGFloat ly = 152, lh = top - 164; if (page == 4) { numbers.frame = NSMakeRect(pad, 146, Wp - 2 * pad, 86); [quality setFrameOrigin:NSMakePoint(Wp - pad - quality.wish, 242)]; qualityName.frame = NSMakeRect(pad, 250, Wp - 2 * pad - quality.wish - 8, 20); qualityNote.frame = NSMakeRect(pad, 282, Wp - 2 * pad, 18); [freeSwitch setFrameOrigin:NSMakePoint(Wp - pad - freeSwitch.wish, 308)]; freeName.frame = NSMakeRect(pad, 316, Wp - 2 * pad - freeSwitch.wish - 8, 20); line.frame = NSMakeRect(pad, 356, Wp - 2 * pad, 46); lineNote.frame = NSMakeRect(pad, 401, Wp - 2 * pad, 18); ly = 432; lh = top - 442; } if (page == 2 && editing) { editHint.frame = NSMakeRect(pad, 143, Wp - 2 * pad, 20); ly = 176; lh = top - 12 - ly; } else if (page == 2) { folderStrip.frame = NSMakeRect(pad, 146, Wp - pad - 20, 38); ly = 190; strength.frame = NSMakeRect(pad, top - 90, Wp - 2 * pad, 76); lh = top - 90 - 12 - ly; }
+    CGFloat ly = 152, lh = top - 164; if (page == 4) { numbers.frame = NSMakeRect(pad, 146, Wp - 2 * pad, 86); [quality setFrameOrigin:NSMakePoint(Wp - pad - quality.wish, 242)]; qualityName.frame = NSMakeRect(pad, 250, Wp - 2 * pad - quality.wish - 8, 20); qualityName.alphaValue = Wp - 2 * pad - quality.wish - 8 < 38 ? 0 : 1; qualityNote.frame = NSMakeRect(pad, 282, Wp - 2 * pad, 18); [freeSwitch setFrameOrigin:NSMakePoint(Wp - pad - freeSwitch.wish, 308)]; freeName.frame = NSMakeRect(pad, 316, Wp - 2 * pad - freeSwitch.wish - 8, 20); line.frame = NSMakeRect(pad, 356, Wp - 2 * pad, 46); lineNote.frame = NSMakeRect(pad, 401, Wp - 2 * pad, 18); ly = 432; lh = top - 442; } if (page == 2 && editing) { editHint.frame = NSMakeRect(pad, 143, Wp - 2 * pad, 20); ly = 176; lh = top - 12 - ly; } else if (page == 2) { folderStrip.frame = NSMakeRect(pad, 146, Wp - pad - 20, 38); ly = 190; strength.frame = NSMakeRect(pad, top - 90, Wp - 2 * pad, 76); lh = top - 90 - 12 - ly; }
     list.frame = NSMakeRect(12, ly, Wp - 24, lh); CGFloat lw = Wp - 24;
     [self peeks]; const bool onLight = page == 1 && group == 0, onModes = page == 1 && group == 4; if (onLight && light) [self arrangeLight:lw height:lh]; else if (onModes && modeBoard) [self arrangeModes:lw height:lh];
     else if (page == 1 || page == 4) {      // five rows always fit; the first slider is always at the same height
@@ -1147,7 +1297,7 @@ static NSArray<NSString *> *const GAMMAS = @[@"Normal", @"Cine1", @"Cine2", @"S-
     else { for (NSView *v in list.documentView.subviews) [v setFrameSize:NSMakeSize(lw - 12, v.frame.size.height)]; NSRect d = list.documentView.frame; d.size.width = lw; list.documentView.frame = d; }
     if (page) { [self drawModes]; return; }
     // eyebrow, number, one grey sentence, - and +: the middle of the - + buttons sits just under the middle of the wheel
-    const CGFloat by = top - 108, ry = 142; numWide = Wp - pad - show - 16; numMax = fmin(140, fmax(84, (Hp - 108) * .176)); eyeY = by; reel.frame = NSMakeRect(0, ry, Wp - show - 4, by - 8 - ry); reel.mid = cy - ry; reel.left = getenv("RAWCAM_CENTER") ? 0 : pad + 2; reel.big = numMax * .76; reel.band = Wp - show; reel.needsDisplay = YES;
+    const CGFloat by = top - 108, ry = 142; numWide = Wp - pad - show - 16; numMax = fmin(140, fmax(84, (Hp - 108) * .176)); eyeY = by; reel.frame = NSMakeRect(0, ry, Wp - show - 4, by - 8 - ry); reel.mid = cy - ry; areas.frame = NSMakeRect(0, ry, Wp - show - 4, by + 40 - ry); areas.mid = cy - ry; reel.left = getenv("RAWCAM_CENTER") ? 0 : pad + 2; reel.big = numMax * .76; reel.band = Wp - show; reel.needsDisplay = YES;
     minus.frame = NSMakeRect(pad, by, 48, 48); plus.frame = NSMakeRect(pad + 60, by, 48, 48); rule.frame = NSMakeRect(pad + 2, top - 30, 15, 2); [self drawNumber];
 }
 
@@ -1156,7 +1306,7 @@ static NSArray<NSString *> *const GAMMAS = @[@"Normal", @"Cine1", @"Cine2", @"S-
 - (void)loadParam { wheel.asleep = false; camTimer = nil; [self sizes]; wheel.pos = [self posNow]; [self syncStrip]; [self dialOnOff]; [self arrange]; }
 - (void)dialOnOff { bool off = page != 0; if (wheel.hidden == off && minus.hidden == off) return; wheel.hidden = minus.hidden = plus.hidden = off; [self arrange]; if (!off) [wheel rollIn]; }      // auto focus needs no wheel
 - (void)sizes {      // the wheel takes the scale of the picked value
-    int cam = [self camOf:param]; if (cam == FOCUS) { NSMutableArray *a = [NSMutableArray new]; for (int i = 0; i <= 100; i++) [a addObject:[NSString stringWithFormat:@"%d", i]]; reel.items = a; strip.items = @[@"AUTO", @"MANUAL"]; strip.dot = [self manualFocus]; wheel.count = 4000; wheel.degPer = 4; focusAt = 2000; shownOptions.clear(); }
+    int cam = [self camOf:param]; if (cam == FOCUS) { NSMutableArray *a = [NSMutableArray new]; for (int i = 0; i <= 100; i++) [a addObject:[NSString stringWithFormat:@"%d", i]]; reel.items = a; strip.items = [self focusKinds]; [strip fit]; strip.dot = [self focusKind]; wheel.count = 4000; wheel.degPer = 4; focusAt = 2000; shownOptions.clear(); }
     else if (cam >= 0) {
         std::vector<int64_t> o = [self options:cam]; shownOptions = o; NSMutableArray *a = [NSMutableArray new]; NSInteger dotAt = -1; for (size_t i = 0; i < o.size(); i++) { [a addObject:camText(cam, o[i])]; if ((cam == ISO && o[i] == 500) || (cam == SHUTTER && o[i] == (1 << 16 | 60))) dotAt = i; }
         reel.items = a; strip.dot = dotAt; wheel.count = o.size() ? o.size() - 1 : 0; wheel.degPer = 360.0 / 200 * 5;
@@ -1167,15 +1317,15 @@ static NSArray<NSString *> *const GAMMAS = @[@"Normal", @"Cine1", @"Cine2", @"S-
     int cam = [self camOf:param]; if (cam == FOCUS) return 2000; if (cam >= 0) { int64_t v = [self camValue:cam]; for (size_t i = 0; i < shownOptions.size(); i++) if (shownOptions[i] == v) return i; return 0; }
     const Knob &k = [self knob:param]; return ([set[param] doubleValue] - k.lo) / k.step;
 }
-- (void)syncStrip { int cam = [self camOf:param]; if (cam == FOCUS) { if (!strip.busy) strip.pos = [self manualFocus]; strip.dot = [self manualFocus]; reel.pos = fmax(0, camNow[FOCUSPOS].load()); } else reel.pos = wheel.pos; }
+- (void)syncStrip { int cam = [self camOf:param]; if (cam == FOCUS) { if (!strip.busy) strip.pos = [self focusKind]; strip.dot = [self focusKind]; reel.pos = fmax(0, camNow[FOCUSPOS].load()); } else reel.pos = wheel.pos; }
 - (void)dialled:(double)p done:(bool)done {      // the wheel was turned
     int cam = [self camOf:param]; touched = now();
-    if (cam == FOCUS) { double d = p - focusAt; if (![self manualFocus]) { if (fabs(p - 2000) > 1) camWant[FOCUS] = 1; } int st = (int)trunc(d); if (st) { focusMove += st; focusAt += st; } if (done) { focusAt = 2000; wheel.pos = 2000; } [self drawNumber]; return; }
+    if (cam == FOCUS) { double d = p - focusAt; if (![self manualFocus]) { if (fabs(p - 2000) > 1) [self focusTo:1]; } int st = (int)trunc(d); if (st) { focusMove += st; focusAt += st; } if (done) { focusAt = 2000; wheel.pos = 2000; } [self drawNumber]; return; }
     [self syncStrip]; if (cam >= 0) [self camSoon]; else [self warmTo:p]; [self drawNumber];
 }
 - (void)stripped:(double)p done:(bool)done {     // the strip was scrolled
     touched = now();
-    int cam = [self camOf:param]; if (cam == FOCUS) { if (done && camNow[FOCUS] >= 0) camWant[FOCUS] = lround(p) ? 1 : 32772; } else { wheel.pos = p; if (cam >= 0) [self camSoon]; else [self warmTo:p]; } [self drawNumber];
+    int cam = [self camOf:param]; if (cam == FOCUS) { if (done) [self focusTo:(int)lround(p)]; } else { wheel.pos = p; if (cam >= 0) [self camSoon]; else [self warmTo:p]; } [self drawNumber];
 }
 - (void)warmTo:(double)p { const Knob &k = [self knob:param]; set[param] = @(k.lo + p * k.step); [self applyKnobs]; [self saveSoon]; }
 - (void)step:(int)d { if ([self camOf:param] == FOCUS) { if (![self manualFocus]) return; focusMove += d; touched = now(); return; } [wheel glideTo:round(wheel.pos) + d tell:true]; }
@@ -1189,7 +1339,7 @@ static NSArray<NSString *> *const GAMMAS = @[@"Normal", @"Cine1", @"Cine2", @"S-
     return cam == FOCUS ? okieScale(.4) : cam == ISO ? okieScale(t) : okieScale(.62 * (1 - t));      // more light = warmer; red is kept for noise
 }
 - (NSString *)wordsNow {
-    int cam = [self camOf:param]; long i = lround(wheel.pos); if (cam == FOCUS && camNow[FOCUS] >= 0) return [self manualFocus] ? @"0 is near, 100 is far" : @"The camera focuses";
+    int cam = [self camOf:param]; long i = lround(wheel.pos); if (cam == FOCUS && camNow[FOCUS] >= 0) return [self focusWords:NO];
     if (cam < 0) { const Knob &k = [self knob:param]; double v = [set[param] doubleValue]; return isNormal(k, v) ? @"Normal" : v < k.def ? @"Cooler" : @"Warmer"; }
     if (camNow[cam] < 0) return @"Waiting for the camera"; if (i < 0 || i >= (long)shownOptions.size()) return @""; int64_t v = shownOptions[i], b = v & 0xFFFF;
     if (cam == ISO) return v >= 0xFFFFFF ? @"Camera decides" : v <= 800 ? @"Clean" : v <= 2500 ? @"Some grain" : @"Very grainy";
@@ -1204,7 +1354,7 @@ static NSArray<NSString *> *const GAMMAS = @[@"Normal", @"Cine1", @"Cine2", @"S-
     
     // big, but never into the wheel: the size only changes when the number gets longer or shorter
     NSString *wide = [big stringByReplacingOccurrencesOfString:@"[0-9]" withString:@"0" options:NSRegularExpressionSearch range:NSMakeRange(0, big.length)]; CGFloat w100 = [wide sizeWithAttributes:@{NSFontAttributeName: sora(800, 100), NSKernAttributeName: @(-3)}].width, size = floor(fmin(big.length > 2 ? numMax * .76 : numMax, numWide / fmax(1, w100) * 100));
-const bool af = cam == FOCUS && ![self manualFocus]; reel.middle = none ? @"Off" : af ? @"Auto" : nil; reel.dim = none || af ? .6 : 0; if (cam == FOCUS) wheel.asleep = af; minus.alphaValue = plus.alphaValue = none || af ? .35 : 1; reel.tint = c.ns();
+const bool af = cam == FOCUS && ![self manualFocus]; reel.middle = none ? @"Off" : af ? [self focusWord] : nil; reel.dim = none || af ? .6 : 0; if (cam == FOCUS) wheel.asleep = af; const bool menu = [self areasShown]; areas.hidden = !menu; reel.hidden = menu; if (menu) { areas.items = [self areaCodes]; areas.on = [self areaNow]; areas.hint = [self focusWords:NO]; } minus.alphaValue = plus.alphaValue = menu ? 0 : none || af ? .35 : 1; reel.tint = c.ns();
     [self set:eyebrow text:title.uppercaseString font:manrope(700, 15) color:white(.45) kern:1]; [self set:state text:[self wordsNow] font:manrope(600, 15) color:white(.45) kern:0]; [self set:number text:big font:sora(800, size) color:wheel.asleep ? white(.3) : rgb(0xF6F5F7) kern:-size * .03];
     [reel placeNotes]; [wheel tint:c gain:1]; accent = c.ns(); [self pageTitle]; [self drawModes];
 }
@@ -1398,13 +1548,15 @@ const bool af = cam == FOCUS && ![self manualFocus]; reel.middle = none ? @"Off"
 - (void)basePicked:(NSInteger)i { if ([set[@"gamma"] intValue]) set[@"gamma"] = @0; else set[@"normal"] = @(i == 1); [self changed]; }
 - (void)viewMenu {
     NSMenu *m = [NSMenu new]; NSArray *n = @[@"Finished picture", @"Before the LUT", @"Focus help (green edges)", @"Too bright / too dark", @"Movement map", @"Sensor picture"];
-    for (NSUInteger i = 0; i < n.count; i++) { NSMenuItem *it = [m addItemWithTitle:n[i] action:@selector(viewPicked:) keyEquivalent:@""]; it.target = self; it.tag = i; it.state = [set[@"view"] intValue] == (int)i; } [m addItem:NSMenuItem.separatorItem]; NSMenuItem *up = [m addItemWithTitle:@"Turn upside down" action:@selector(flipView:) keyEquivalent:@""]; up.target = self; [m popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, 42) inView:eyeBtn];
+    for (NSUInteger i = 0; i < n.count; i++) { NSMenuItem *it = [m addItemWithTitle:n[i] action:@selector(viewPicked:) keyEquivalent:@""]; it.target = self; it.tag = i; it.state = [set[@"view"] intValue] == (int)i; } [m addItem:NSMenuItem.separatorItem]; NSMenuItem *up = [m addItemWithTitle:@"Turn upside down" action:@selector(flipView:) keyEquivalent:@""]; up.target = self; NSMenuItem *lv = [m addItemWithTitle:@"Sound meter" action:@selector(meterSwitch:) keyEquivalent:@""]; lv.target = self; lv.state = [set[@"meter"] intValue] ? NSControlStateValueOn : NSControlStateValueOff; [m addItem:NSMenuItem.separatorItem]; NSMenuItem *fw = [m addItemWithTitle:@"Fit window to picture" action:@selector(fitWindow:) keyEquivalent:@""]; fw.target = self; [m popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, 42) inView:eyeBtn];
 }
 - (void)viewPicked:(NSMenuItem *)m { set[@"view"] = @(m.tag); eyeBtn.on = m.tag != 0; [self applyKnobs]; }
-- (void)placeHead {      // in the middle of the picture, but never under the buttons at the top right
-    CGFloat fw = turnBtn.frame.origin.x + 16 + 132, w = ceil(headSub.attributedStringValue.size.width) + 8, right = remoteBtn.frame.origin.x - 8, x = fmax(76, fmin((fw - w) / 2, right - w)); w = fmin(w, right - x);
-    headSub.frame = NSMakeRect(x, 35, w, 18); head.frame = NSMakeRect(x + w / 2 - 60, 14, 120, 21);
+- (void)placeHead {      // in the middle of the picture, but never under the buttons at the top right. A narrow picture: on the left, under the window buttons
+    const CGFloat fw = screen.frame.size.width, w = ceil(headSub.attributedStringValue.size.width) + 8, right = fw - 14 - 44 - 8; const bool low = right - 76 < fmin(w, 130); head.hidden = low && screen.frame.size.height < 250; headSub.hidden = low && (head.hidden || !liveBad); head.alignment = headSub.alignment = low ? NSTextAlignmentLeft : NSTextAlignmentCenter;
+    if (low) { head.frame = NSMakeRect(18, 54, 120, 21); headSub.frame = NSMakeRect(18, 75, fmin(w, fw - 90), 18); return; }
+    const CGFloat x = fmax(76, fmin((fw - w) / 2, right - w)), ww = fmin(w, right - x); headSub.frame = NSMakeRect(x, 35, ww, 18); head.frame = NSMakeRect(x + ww / 2 - 60, 14, 120, 21);
 }
+- (void)headUnder:(double)l open:(double)o { const double a = !o || fmax(NSMaxX(headSub.hidden ? head.frame : headSub.frame), NSMaxX(head.frame)) < l || head.frame.origin.y > 50 ? 1 : fmax(0, 1 - o * 3); head.alphaValue = headSub.alphaValue = a; }      // the open bar needs the place of the text
 - (void)quarterLeft { [self setTurn:(screen.turn + 270) % 360]; }
 - (void)flipView:(id)x { [self setTurn:(screen.turn + 180) % 360]; }
 - (void)gridSwitch { screen.grid = !screen.grid; gridBtn.on = screen.grid; set[@"grid"] = @(screen.grid); [self saveSoon]; }
@@ -1429,7 +1581,7 @@ const bool af = cam == FOCUS && ![self manualFocus]; reel.middle = none ? @"Off"
 }
 - (NSString *)saveLookAs:(NSString *)n {      // the name it got, nil = this name does not work
     n = [[[[n componentsSeparatedByCharactersInSet:NSCharacterSet.controlCharacterSet] componentsJoinedByString:@" "] stringByReplacingOccurrencesOfString:@"/" withString:@"-"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]; if (!n.length || [n hasPrefix:@"."]) return nil;
-    NSMutableDictionary *d = [set mutableCopy]; for (NSString *k in @[@"view", @"turn", @"grid", @"page", @"param", @"group", @"panelTall", @"panelWide", @"panelOff", @"favLuts", @"lutPlan", @"lutFolders", @"lutRules", @"myLUT", @"myLook", @"rawFull", @"wide", @"sixty", @"noCable", @"recordFor60", @"follow", @"focusWay", @"buffer", @"buffer60", @"bufferWait", @"celsius", @"remote"]) [d removeObjectForKey:k]; for (auto &a : adj) [d removeObjectForKey:a.key];
+    NSMutableDictionary *d = [set mutableCopy]; for (NSString *k in @[@"view", @"turn", @"grid", @"page", @"param", @"group", @"panelTall", @"panelWide", @"panelOff", @"small", @"favLuts", @"lutPlan", @"lutFolders", @"lutRules", @"myLUT", @"myLook", @"rawFull", @"wide", @"followFrom60", @"sixty", @"noCable", @"recordFor60", @"follow", @"focusWay", @"buffer", @"buffer60", @"bufferWait", @"celsius", @"remote", @"camOut", @"camWhole", @"cutWide", @"cutTall", @"turnTall", @"camUp", @"camSide", @"sound", @"meter"]) [d removeObjectForKey:k]; for (auto &a : adj) [d removeObjectForKey:a.key];
     bool ok = [[NSJSONSerialization dataWithJSONObject:d options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:nil] writeToFile:[self lookFile:n] atomically:YES]; looksNew = true; if (page == 3) [self fillLooks]; return ok ? n : nil;
 }
 - (void)loadLook:(NSString *)p {
@@ -1460,14 +1612,32 @@ const bool af = cam == FOCUS && ![self manualFocus]; reel.middle = none ? @"Off"
 }
 - (void)rawKind:(int)k {
     if (k == FAST && recordOk && !liveSince && !getenv("RAWCAM_FAKE")) { std::lock_guard<std::mutex> l(noteMu); fullNote = "60 starts when the camera is live"; quality.index = wantKind; return; }      // it presses the record button: never later by itself
-    set[@"rawFull"] = @(k == FULLRAW); set[@"wide"] = @(k == WIDE); set[@"sixty"] = @(k == FAST); wantKind = k; if (k == FAST) look60 = true; { std::lock_guard<std::mutex> l(noteMu); fullNote.clear(); } quality.index = k; if (k != WIDE) [self follow:NO]; [self saveSoon]; }
+    set[@"rawFull"] = @(k == FULLRAW); set[@"wide"] = @(k == WIDE); set[@"sixty"] = @(k == FAST); wantKind = k; set[@"followFrom60"] = @NO; if (k == FAST) look60 = true; { std::lock_guard<std::mutex> l(noteMu); fullNote.clear(); } quality.index = k; if (k != WIDE) [self follow:NO]; [self saveSoon]; }
 - (void)freeKind:(bool)on { set[@"noCable"] = @(on); freeOk = on; look60 = true; unhint(); freeSwitch.index = on; [self saveSoon]; }      // 60 without the HDMI cable: on or off
-- (void)follow:(bool)on { set[@"follow"] = @(on); if (on && !following) finder.forget(); if (on && wantKind != WIDE) [self rawKind:WIDE]; following = on; followBtn.on = on; [self saveSoon]; }      // off: the picture glides back to the middle and stays wide, so nothing stops
+- (void)follow:(bool)on { set[@"follow"] = @(on); if (on && !following) finder.forget(); if (on && wantKind != WIDE) { const bool was = wantKind == FAST; [self rawKind:WIDE]; set[@"followFrom60"] = @(was); } const bool stop = following && !on; following = on; followBtn.on = on; [self saveSoon];
+    if (stop && wantKind == WIDE && [set[@"followFrom60"] boolValue]) { __weak App *me = self; dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ App *s = me; if (s && !s->following && wantKind == WIDE && [s->set[@"followFrom60"] boolValue]) [s rawKind:FAST]; }); }
+}      // off: the picture glides back to the middle; when it was on 60 before, it goes back to 60
 - (void)followSwitch { [self follow:!following]; }
-- (bool)focusAtX:(double)x y:(double)y { return [self focusAtX:x y:y turn:screen.turn]; }
-- (bool)focusAtX:(double)x y:(double)y turn:(int)t {      // a click on the picture: which place on the sensor is that?
-    if (!focusWay || [self manualFocus] || camNow[FOCUS] < 0) return false; double c = t == 90 ? y : t == 270 ? 1 - y : t == 180 ? 1 - x : x, r = t == 90 ? 1 - x : t == 270 ? x : t == 180 ? 1 - y : y;
-    if (kindNow == FAST) { c = (FX + c * FW) / W; r = (FY + r * FH) / H; } else r = (cutTop + r * H) / rowsOf(kindNow); focusSpot = cameraSpot(c, r); return true;
+- (bool)canTap { return camNow[FOCUS] >= 0 && ![self manualFocus] && (hasAreas() || focusWay == 2); }      // like the camera: touch does nothing in Manual Focus
+static double arrowAt = -9;
+- (bool)focusAtX:(double)x y:(double)y turn:(int)t reach:(double)reach twice:(bool)twice {      // a click on the picture: which place on the sensor is that? In Zone one click only moves the Zone there, the second one tracks
+    if (![self canTap]) return false; double c = t == 90 ? y : t == 270 ? 1 - y : t == 180 ? 1 - x : x, r = t == 90 ? 1 - x : t == 270 ? x : t == 180 ? 1 - y : y;
+    if ([self zoneMoves]) for (NSArray<NSNumber *> *a in [self focusFrames]) if (const int k = a[0].intValue - 4; k >= 0 && hypot(c - a[1].doubleValue - a[3].doubleValue / 2, (r - a[2].doubleValue - a[4].doubleValue / 2) * H / W) < reach) { [self zoneStep:k + 4]; arrowAt = now(); return true; }      // one of the Zone's arrows
+    if (twice && now() - arrowAt < .6) return true;      // two quick clicks on an arrow that has just gone
+    if (kindNow != FAST) r = (cutTop + r * H) / rowsOf(kindNow);
+    if ([self zoneMoves] && !twice) { const double C = kindNow == FAST ? (FX + c * FW) / W : c, R = kindNow == FAST ? (FY + r * FH) / H : r; [self zoneColumn:1 + (int)lround((C - .5) / ZONEX) row:1 + (int)lround((R - .5) / ZONEY)]; return true; }
+    [self focusOn:c row:r]; return true;
+}
+- (void)fingers:(NSEvent *)e {      // two fingers on the touchpad, over the picture: the Zone goes with them place by place, the Flexible Spot smoothly
+    if (!visible || page != 0 || ![param isEqual:@"focus"] || !hasAreas() || [self manualFocus] || tracking || trackWait || e.momentumPhase != NSEventPhaseNone) return;      // it stops when the fingers stop
+    static double ax, ay, sentAt; const double f = e.directionInvertedFromDevice ? 1 : -1, k = e.hasPreciseScrollingDeltas ? 1 : 60, dx = f * k * e.scrollingDeltaX, dy = f * k * e.scrollingDeltaY; if (e.phase == NSEventPhaseBegan || e.phase == NSEventPhaseMayBegin) ax = ay = 0; const int t = screen.turn;
+    if ([self zoneMoves]) {      // about 1.5 cm on the touchpad = one place. Only the stronger direction counts
+        const double STEP = 60; ax += dx; ay += dy; const int had = [self zonePlace]; for (int i = 0; i < 3 && fmax(fabs(ax), fabs(ay)) >= STEP; i++) { const bool side = fabs(ax) >= fabs(ay); double &a = side ? ax : ay; const int seen = side ? (a < 0 ? 0 : 2) : (a < 0 ? 1 : 3); a -= a < 0 ? -STEP : STEP; (side ? ay : ax) = 0; [self zoneStep:4 + (seen - t / 90 + 4) % 4]; }
+        if ([self zonePlace] != had) { tock(); [self drawFrames]; } return;
+    }
+    if (!isSpot([self areaNow])) return; const bool last = e.phase == NSEventPhaseEnded || e.phase == NSEventPhaseCancelled || e.phase == NSEventPhaseNone; const NSRect q = [screen picRect]; if (q.size.width < 1) return;
+    const double x = dx / q.size.width, y = dy / q.size.height; double c = t == 90 ? y : t == 270 ? -y : t == 180 ? -x : x, r = t == 90 ? -x : t == 270 ? x : t == 180 ? -y : y; if (kindNow == FAST) { c *= (double)FW / W; r *= (double)FH / H; } else r *= (double)H / rowsOf(kindNow); if (!c && !r && !last) return;
+    { std::lock_guard<std::mutex> l(boxMu); if (!spotBox.on) spotBox = {true, .5, .5, .153, .206}; spotAt = now(); spotBox.x = fmin(.852, fmax(.148, spotBox.x + c)); spotBox.y = fmin(.811, fmax(.189, spotBox.y + r)); if (last || now() - sentAt > .25) { sentAt = now(); focusSpot = cameraSpot(spotBox.x, spotBox.y); } } [self drawFrames];      // the frame goes with the fingers at once, the camera gets the place 4 times a second and at the end
 }
 - (void)recordRaw:(id)x { if (recLeft > 0) return; recPath = [[self folder:@"clips"] stringByAppendingFormat:@"/%@.RAW", [self stamp]]; recLeft = is60(kindNow) ? 300 : 150; }
 - (NSArray *)adjKeys { NSMutableArray *a = [NSMutableArray new]; for (auto &x : adj) [a addObject:x.key]; return a; }
@@ -1494,21 +1664,43 @@ const bool af = cam == FOCUS && ![self manualFocus]; reel.middle = none ? @"Off"
     NSArray *names = @[@"iso", @"shutter", @"fstop", @"focus"];
     for (int k = 0; k < 4; k++) if (NSNumber *v = num(names[k])) if (camNow[k] >= 0) camWant[k] = k == SHUTTER ? (1 << 16 | v.longLongValue) : k == ISO && !v.longLongValue ? 0xFFFFFF : v.longLongValue;
     if (NSNumber *v = num(@"noCable")) [self freeKind:v.boolValue]; if (NSNumber *v = num(@"remote")) [self remoteWay:MIN(2, MAX(0, v.intValue))]; if (NSNumber *v = num(@"remoteCard")) [self showRemote:v.boolValue];
+    if (NSNumber *v = num(@"meter")) [self meterTo:MIN(2, MAX(0, v.intValue))]; if ([self testing] && [c[@"levels"] isKindOfClass:NSArray.class]) for (int k = 0; k < 2; k++) { ears.tops[k] = [c[@"levels"][k] floatValue]; ears.heard = now() + 3; }      // for pictures of the meter
+    if (NSNumber *v = num(@"camOut")) [self camSet:@"camOut" to:MIN(2, MAX(0, v.intValue))]; for (NSString *k in @[@"cutWide", @"cutTall", @"camUp", @"camSide"]) if (NSNumber *v = num(k)) [self camSet:k to:MIN([k hasPrefix:@"cut"] ? 1 : 100, MAX(0, v.intValue))]; if ([c[@"sound"] isKindOfClass:NSString.class]) { [self soundTo:c[@"sound"]]; [self saveSoon]; } if (NSNumber *v = num(@"camCard")) [self showCam:v.boolValue]; if ([c[@"camShot"] isKindOfClass:NSString.class]) camShot = c[@"camShot"];
     if (NSNumber *v = num(@"recordFor60")) { recordOk = v.boolValue; set[@"recordFor60"] = @(v.boolValue); [self saveSoon]; }      // only by script: 60 with a recording, for the time without an HDMI cable
     if (NSNumber *v = num(@"rawFull")) [self rawKind:v.boolValue ? FULLRAW : PACKED]; if (NSNumber *v = num(@"wide")) [self rawKind:v.boolValue ? WIDE : PACKED]; if (NSNumber *v = num(@"sixty")) [self rawKind:v.boolValue ? FAST : PACKED]; if (NSNumber *v = num(@"follow")) [self follow:v.boolValue]; if (NSNumber *v = num(@"focusWay")) { set[@"focusWay"] = @(MIN(2, MAX(0, v.intValue))); focusWay = [set[@"focusWay"] intValue]; [self saveSoon]; } if (NSNumber *v = num(@"buffer")) [self latency:v.intValue]; if (NSNumber *v = num(@"celsius")) { set[@"celsius"] = @(v.boolValue); [self saveSoon]; [self drawGauge]; } if (getenv("RAWCAM_TEST")) if (NSNumber *v = num(@"temp")) { bodyC10 = v.intValue; cellC10 = v.intValue - 80; } if (num(@"reload")) [self reload:nil]; if (num(@"realign")) wantRealign = true; if (num(@"dump")) wantDump = true; if (num(@"record")) [self recordRaw:nil]; if (num(@"photo")) [self takePhoto:nil];
     NSString *pk = [c[@"param"] isKindOfClass:NSString.class] ? c[@"param"] : nil; if (num(@"tab") || pk) [self showPage:num(@"tab") ? MIN(4, MAX(0, num(@"tab").intValue)) : page param:pk]; if (NSNumber *v = num(@"group")) [self showPage:1 param:nil], [self showGroup:MIN(4, MAX(0, v.intValue))];
     if (NSNumber *v = num(@"turn")) [self setTurn:(v.intValue / 90 * 90) % 360]; if (NSNumber *v = num(@"panel")) [self panelTo:v.doubleValue];
     if (NSNumber *v = num(@"reelAt")) if (getenv("RAWCAM_TEST")) reel.pos = v.doubleValue;      // halfway between two numbers, for pictures
+    if (NSNumber *v = num(@"area")) [self area:v.longLongValue]; if (NSNumber *v = num(@"zone")) if (v.intValue >= 1 && v.intValue <= 9) [self zoneColumn:(v.intValue - 1) % 3 row:(v.intValue - 1) / 3]; if (c[@"untrack"]) [self untrack]; if (NSNumber *v = num(@"trackX")) if (NSNumber *u = num(@"trackY")) [self focusAtX:fmin(1, fmax(0, v.doubleValue)) y:fmin(1, fmax(0, u.doubleValue)) turn:screen.turn reach:.035 twice:num(@"once") == nil];      // the same as a click on the picture, 0 to 1
     if (NSNumber *v = num(@"wheel")) [wheel glideTo:v.doubleValue tell:true]; if (NSNumber *v = num(@"strip")) [strip glideTo:v.doubleValue tell:true];      // same way as a finger
     if (NSNumber *v = num(@"folder")) [folderStrip glideTo:v.doubleValue tell:true]; if (NSNumber *v = num(@"name")) { NSArray *a = list.documentView.subviews; if (page == 2 && v.unsignedIntegerValue < a.count && [a[v.intValue] isKindOfClass:Tap.class] && [a[v.intValue] act]) [a[v.intValue] act](); } if (NSNumber *v = num(@"width")) [win setContentSize:NSMakeSize(v.doubleValue, num(@"height") ? num(@"height").doubleValue : win.contentView.frame.size.height)];
     if (getenv("RAWCAM_TEST") && [c[@"drag"] isKindOfClass:NSString.class]) {      // tests only: a pretend mouse, "x,y,x,y,..." from the top left of the window
-        NSArray<NSString *> *q = [c[@"drag"] componentsSeparatedByString:@","]; CGFloat H = win.contentView.bounds.size.height; auto send = [&](NSEventType t, double x, double y) { [self->win sendEvent:[NSEvent mouseEventWithType:t location:NSMakePoint(x, H - y) modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:self->win.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1]]; };
+        NSArray<NSString *> *q = [c[@"drag"] componentsSeparatedByString:@","]; CGFloat H = win.contentView.bounds.size.height; auto send = [&](NSEventType t, double x, double y) { [self->win sendEvent:[NSEvent mouseEventWithType:t location:NSMakePoint(x, H - y) modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:self->win.windowNumber context:nil eventNumber:0 clickCount:num(@"clicks") ? num(@"clicks").intValue : 1 pressure:1]]; };
         double x = q[0].doubleValue, y = q[1].doubleValue; send(NSEventTypeLeftMouseDown, x, y); for (NSUInteger i = 2; i + 1 < q.count; i += 2) { double x1 = q[i].doubleValue, y1 = q[i + 1].doubleValue; for (int k = 1; k <= 8; k++) send(NSEventTypeLeftMouseDragged, x + (x1 - x) * k / 8, y + (y1 - y) * k / 8); x = x1; y = y1; } if (!num(@"hold")) send(NSEventTypeLeftMouseUp, x, y);
     }
+    if (getenv("RAWCAM_TEST") && [c[@"scroll"] isKindOfClass:NSString.class]) {      // tests only: two pretend fingers on the picture, "x,y" in points, right and down = plus. "noend" = they stay on
+        NSArray<NSString *> *q = [c[@"scroll"] componentsSeparatedByString:@","]; auto roll = [&](int ph, int x, int y, int slide) { CGEventRef g = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, -y, -x); CGEventSetIntegerValueField(g, kCGScrollWheelEventIsContinuous, 1); CGEventSetIntegerValueField(g, kCGScrollWheelEventScrollPhase, ph); CGEventSetIntegerValueField(g, kCGScrollWheelEventMomentumPhase, slide); [self->screen scrollWheel:[NSEvent eventWithCGEvent:g]]; CFRelease(g); };
+        roll(1, 0, 0, 0); for (int i = 0; i < 10; i++) roll(2, q[0].intValue / 10, q[1].intValue / 10, 0); if (q.count < 3) { roll(4, 0, 0, 0); for (int i = 0; i < 5; i++) roll(0, 40, 40, 2); }
+    }
     if (num(@"release") && getenv("RAWCAM_TEST")) { NSPoint m = NSMakePoint(num(@"release").doubleValue, win.contentView.bounds.size.height - num(@"releaseY").doubleValue); [win sendEvent:[NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:m modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:win.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1]]; }
+    if (getenv("RAWCAM_TEST") && [c[@"film"] isKindOfClass:NSString.class]) {      // tests only: the button bar as a film, 30 pictures per second. filmMouse = where the mouse is in each picture, from the left of the window, "-" = away
+        typedef CGImageRef (*Fn)(CGRect, uint32_t, uint32_t, uint32_t); Fn fn = (Fn)dlsym(RTLD_DEFAULT, "CGWindowListCreateImage"); int n = 0; dock->frozen = true; const double H0 = win.contentView.bounds.size.height, SH = NSScreen.screens[0].frame.size.height; const NSRect f = win.frame; const CGRect box = CGRectMake(f.origin.x, SH - NSMaxY(f), num(@"filmW").doubleValue ?: f.size.width, num(@"filmH").doubleValue ?: 120);
+        for (NSString *m in [c[@"filmMouse"] componentsSeparatedByString:@","]) {
+            if (![m isEqual:@"-"]) { [dock mouseMoved:[NSEvent mouseEventWithType:NSEventTypeMouseMoved location:NSMakePoint(m.doubleValue, H0 - 34) modifierFlags:0 timestamp:0 windowNumber:win.windowNumber context:nil eventNumber:0 clickCount:0 pressure:0]]; } else [dock open:false];
+            [dock step:1 / 30.]; [win displayIfNeeded]; [CATransaction flush]; usleep(18000); CGImageRef im = fn(box, 8, (uint32_t)win.windowNumber, 1); if (im) { CGImageDestinationRef o = CGImageDestinationCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:[c[@"film"] stringByAppendingFormat:@"%03d.png", n++]], CFSTR("public.png"), 1, NULL); CGImageDestinationAddImage(o, im, NULL); CGImageDestinationFinalize(o); CFRelease(o); CGImageRelease(im); }
+        }
+    }
+    if (getenv("RAWCAM_TEST") && num(@"dockStep")) { dock->frozen = true; const double d = num(@"dockStep").doubleValue; if (d > 0) [dock step:d]; [dock paint]; [CATransaction flush]; }      // tests only: a film picture by picture
+    if (getenv("RAWCAM_TEST") && [c[@"snap"] isKindOfClass:NSString.class]) { std::lock_guard<std::mutex> l(pmu); photo = c[@"snap"]; }      // tests only: a photo to this place
+    if (getenv("RAWCAM_TEST") && [c[@"ask"] isKindOfClass:NSString.class]) {      // tests only: "9207:D2DC:4:A000F0,...". Never the camera's buttons, except the focus point
+        for (NSString *q in [c[@"ask"] componentsSeparatedByString:@","]) { unsigned o = 0, k = 0, n = 0, v = 0; if (sscanf(q.UTF8String, "%x:%x:%u:%x", &o, &k, &n, &v) == 4 && n <= 4 && (o == 0x9205 || o == 0x9207) && (k == 0xD2DC || !((k >= 0xD2C1 && k <= 0xD2CA) || (k >= 0xD2D5 && k <= 0xD2DE)))) { std::lock_guard<std::mutex> l(askMu); askList.push_back({o, k, n, v}); } }
+    }
+    if (getenv("RAWCAM_TEST") && [c[@"hover"] isKindOfClass:NSString.class]) {      // tests only: the mouse over the picture, "x,y" from the top left of the window
+        NSArray<NSString *> *q = [c[@"hover"] componentsSeparatedByString:@","]; [dock mouseMoved:[NSEvent mouseEventWithType:NSEventTypeMouseMoved location:NSMakePoint(q[0].doubleValue, win.contentView.bounds.size.height - q[1].doubleValue) modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:win.windowNumber context:nil eventNumber:0 clickCount:0 pressure:0]];
+    }
     if (getenv("RAWCAM_TEST") && [c[@"edge"] isKindOfClass:NSString.class]) {      // tests only: pull at an edge of the window: "x,y,dx,dy" with x, y = -1, 0, 1 (left / right, bottom / top)
-        NSArray<NSString *> *q = [c[@"edge"] componentsSeparatedByString:@","]; NSMutableArray *o = [NSMutableArray new]; NSRect f0 = win.frame; [self windowWillStartLiveResize:[NSNotification notificationWithName:@"x" object:win]]; pullX = q[0].intValue; pullY = q[1].intValue; double dx = q[2].doubleValue, dy = q[3].doubleValue;
-        for (int i = 1; i <= 40; i++) { NSSize p = NSMakeSize(pullX ? f0.size.width + dx * i / 40 : i % 2 ? win.frame.size.width : f0.size.width, pullY ? f0.size.height + dy * i / 40 : i % 2 ? win.frame.size.height : f0.size.height), z = [self shaped:p]; NSRect r = win.frame; r.origin.y += r.size.height - z.height; r.size = z; [win setFrame:r display:YES]; [o addObject:@[@(z.width), @(z.height)]]; } sizes = o;
+        NSArray<NSString *> *q = [c[@"edge"] componentsSeparatedByString:@","]; NSMutableArray *o = [NSMutableArray new]; const NSRect f0 = win.frame; const int px = q[0].intValue, py = q[1].intValue; const double dx = q[2].doubleValue, dy = q[3].doubleValue;
+        for (int i = 1; i <= 40; i++) { NSRect r = win.frame; const NSSize m = win.minSize; const double t = now(), h = fmax(m.height, f0.size.height + (py ? dy * i / 40 : 0)); r.origin.y += r.size.height - h; r.size = NSMakeSize(fmax(m.width, f0.size.width + (px ? dx * i / 40 : 0)), h); [win setFrame:r display:YES]; const NSRect p = [screen picRect]; [o addObject:@[@(win.frame.size.width), @(win.frame.size.height), @(shared.way), @(round(p.size.width)), @(round(p.size.height)), @(shared.k), @((now() - t) * 1000)]]; } sizes = o;
     }
     if (getenv("RAWCAM_TEST")) {      // tests only: where things are, from the top left of the window
         NSMutableDictionary *pl = [NSMutableDictionary new]; auto at = [&](NSString *n, NSView *v, NSRect f) { NSRect t = [v convertRect:f toView:nil]; pl[n] = @[@(t.origin.x), @(self->win.contentView.bounds.size.height - NSMaxY(t)), @(t.size.width), @(t.size.height)]; };
@@ -1531,24 +1723,34 @@ const bool af = cam == FOCUS && ![self manualFocus]; reel.middle = none ? @"Off"
         if (im) { CGImageDestinationRef o = CGImageDestinationCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:c[@"shot"]], CFSTR("public.png"), 1, NULL); if (o) { CGImageDestinationAddImage(o, im, NULL); CGImageDestinationFinalize(o); CFRelease(o); } CGImageRelease(im); }
         else say("no picture of the window");
     }
-    std::string st; { std::lock_guard<std::mutex> l(statusMu); st = status; } NSMutableDictionary *o = [set mutableCopy]; NSString *pn[NPROP] = {@"iso", @"shutter", @"fstop", @"focus", @"pp", @"battery", @"focusPosition"};
+    std::string st; { std::lock_guard<std::mutex> l(statusMu); st = status; } NSMutableDictionary *o = [set mutableCopy]; NSString *pn[NPROP] = {@"iso", @"shutter", @"fstop", @"focus", @"pp", @"battery", @"focusPosition", @"area", @"zoom", @"tracking"};
     NSMutableDictionary *cam = [NSMutableDictionary new]; for (int k = 0; k < NPROP; k++) cam[pn[k]] = k == SHUTTER ? (id)shutterText(camNow[k]) : @(camNow[k].load());
     cam[@"busy"] = @(camWant[ISO] >= 0 || camWant[SHUTTER] >= 0 || camWant[FSTOP] >= 0 || camWant[FOCUS] >= 0);
-    NSDictionary *all = @{@"state": @(st.c_str()), @"camera": cam, @"settings": o, @"framesOld": @(oldBy.load() + (int)queued.load()), @"lost": @(lostSeq.load()), @"cameraDrops": @(camDrops.load()), @"macMs": @(lagMs.load()), @"gpuMs": @(gpuMs.load()), @"obs": @(syphon.hasClients), @"seq": @(camSeq.load()), @"rawIsFull": @(kindNow == FULLRAW), @"kind": @(kindNow.load()), @"cardLeft": @(cardLeft.load()), @"depth": @(mail.depth.load()), @"cut": @(cutTop.load()), @"following": @(following.load()), @"finder": @[@(finder.looks.load()), @(finder.ms.load()), @(finder.place), @(finder.saw[0]), @(finder.saw[1])], @"profile": [self profileNow], @"rawNote": [self rawNote], @"slots": @(ringSlots.load()), @"body": @(bodyC10 / 10.), @"cell": @(cellC10 / 10.), @"advised": @(mail.tip().advised), @"late": @(mail.tip().misses), @"worstLate": @(round(mail.tip().worst * 10000) / 10), @"skipped": @(mail.replaced), @"shown": @(shown.load()), @"shaders": devInfo ?: @"", @"sliders": [self adjKeys], @"param": param ?: @"", @"places": places ?: @{}, @"sizes": sizes ?: @[], @"folders": [self folderList], @"bin": @[binFolders ?: @[], binLuts ?: @[]], @"hint": hintText ?: @"", @"lit": @([self litRows]), @"wheel": @(wheel.pos), @"strip": @(strip.pos)};
+    NSDictionary *all = @{@"state": @(st.c_str()), @"focus": @{@"frames": [self focusFrames], @"tracking": @(tracking.load()), @"waiting": @(trackWait.load()), @"lost": @(trackLost.load()), @"area": @([self areaNow]), @"areas": [self areaCodes], @"zone": @(zoneCan ? [self zonePlace] : 0), @"looks": @(boxLooks.load()), @"ms": @(round(boxMs * 10) / 10), @"kind": @([self focusKind])}, @"camera": cam, @"settings": o, @"framesOld": @(oldBy.load() + (int)queued.load()), @"lost": @(lostSeq.load()), @"cameraDrops": @(camDrops.load()), @"macMs": @(lagMs.load()), @"gpuMs": @(gpuMs.load()), @"obs": @(syphon.hasClients), @"seq": @(camSeq.load()), @"rawIsFull": @(kindNow == FULLRAW), @"kind": @(kindNow.load()), @"camera2": @{@"state": @(camOut.state.load()), @"sent": @(camOut.sent.load()), @"noRoom": @(camOut.noRoom.load())}, @"sound2": @{@"on": @(ears.on.load()), @"bytes": @(ears.bytes.load()), @"wait": @(round(ears.wait * 1000)), @"late": @(round(ears.late * 1000)), @"pace": @(ears.pace), @"gaps": @(ears.gaps.load()), @"jumps": @(ears.jumps.load()), @"loud": @(ears.loud.load())}, @"cardLeft": @(cardLeft.load()), @"depth": @(mail.depth.load()), @"cut": @(cutTop.load()), @"following": @(following.load()), @"finder": @[@(finder.looks.load()), @(finder.ms.load()), @(finder.place), @(finder.saw[0]), @(finder.saw[1])], @"profile": [self profileNow], @"rawNote": [self rawNote], @"slots": @(ringSlots.load()), @"body": @(bodyC10 / 10.), @"cell": @(cellC10 / 10.), @"advised": @(mail.tip().advised), @"late": @(mail.tip().misses), @"worstLate": @(round(mail.tip().worst * 10000) / 10), @"skipped": @(mail.replaced), @"shown": @(shown.load()), @"shaders": devInfo ?: @"", @"sliders": [self adjKeys], @"param": param ?: @"", @"places": places ?: @{}, @"sizes": sizes ?: @[], @"folders": [self folderList], @"bin": @[binFolders ?: @[], binLuts ?: @[]], @"hint": hintText ?: @"", @"lit": @([self litRows]), @"wheel": @(wheel.pos), @"strip": @(strip.pos)};
     [[NSJSONSerialization dataWithJSONObject:all options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys | NSJSONWritingWithoutEscapingSlashes error:nil] writeToFile:[self.home stringByAppendingPathComponent:@"state.json"] atomically:YES];
 }
 - (NSArray *)profileNow { NSMutableArray *a = [NSMutableArray new]; if (ppThere) for (int k = 0; k < PP_N; k++) [a addObject:ppNow[k] == PP_NONE ? (id)NSNull.null : @(ppNow[k].load())]; return a; }
 - (int)litRows { int n = 0; if (getenv("RAWCAM_TEST")) for (NSView *v in list.documentView.subviews) if ([v respondsToSelector:@selector(lit)] && [(id<Lit>)v lit]) n++; return n; }
 - (NSArray *)folderList { NSMutableArray *a = [NSMutableArray new]; if (getenv("RAWCAM_TEST")) for (NSString *k in allNames) [a addObject:@{@"name": [self nameOf:k], @"id": k, @"n": @(groups[k].count), @"hidden": @([hiddenOnes containsObject:k]), @"first": [groups[k].firstObject lastPathComponent] ?: @""}]; return a; }
+static CGPoint fakeAt; static double fakeT;
 - (void)fakeCamera {      // for tests without a camera: answers like one
     if (!wideClip) kindNow = wantKind.load(); if (!ppThere) { const int v[PP_N] = {7, 0, 11, 1, -3, 0, 0, 0, 0, 0, 0, 0, -7}; for (int k = 0; k < PP_N; k++) ppNow[k] = v[k]; camNow[PP] = 8; ppThere = true; }
     for (int k = 0; k < PP_N; k++) if (int v = ppWant[k].exchange(PP_NONE); v != PP_NONE) { say("pretend camera: profile value %d -> %d", PP_FIRST + k, v); ppNow[k] = v; }
+    static double zoneT; if (zoneWant < 0) zoneT = now(); else if (now() - zoneT > .1) { zoneNow = zoneWant.load(); zoneWant = -1; say("pretend camera: Zone to place %d", zoneNow.load()); }
     if (int64_t f = focusSpot.exchange(-1); f >= 0) say("pretend camera: focus at column %lld, row %lld", f >> 16, f & 0xFFFF);
-    if (camNow[ISO] < 0) { std::lock_guard<std::mutex> l(listMu); allowed[ISO] = {0xFFFFFF, 500, 640, 800, 1000, 1250, 1600, 2000, 2500, 3200, 4000, 5000, 6400, 8000, 10000, 12800, 16000, 20000, 25600, 32000}; allowed[SHUTTER].clear(); for (int d : {4, 5, 6, 8, 10, 13, 15, 20, 25, 30, 40, 50, 60, 80, 100, 125, 160, 200, 250, 320, 400, 500, 640, 800, 1000, 1250, 1600, 2000, 2500, 3200, 4000}) allowed[SHUTTER].push_back(1 << 16 | d); camNow[ISO] = 640; camNow[SHUTTER] = 1 << 16 | 160; camNow[FSTOP] = 140; camNow[FOCUS] = 32772; camNow[FOCUSPOS] = 40; camNow[BATTERY] = 42; bodyC10 = 384; cellC10 = 301; liveSince = now() - 4980; }
-    for (int k : {ISO, SHUTTER, FSTOP, FOCUS}) if (camWant[k] >= 0) { say("pretend camera: %d -> %lld", k, camWant[k].load()); camNow[k] = camWant[k].load(); camWant[k] = -1; } int m = focusMove.exchange(0); if (m) { say("pretend camera: focus %+d", m); camNow[FOCUSPOS] = std::max<int64_t>(0, std::min<int64_t>(100, camNow[FOCUSPOS] + m)); }
+    if (int64_t f = now() - trackEnd < 3.5 ? -1 : trackSpot.exchange(-1); f >= 0) { trackWait = trackLost = false; say("pretend camera: track at column %lld, row %lld", f >> 16, f & 0xFFFF); tracking = true; fakeAt = CGPointMake((f >> 16) / 640., (f & 0xFFFF) / 480.); fakeT = now(); } if (trackOff.exchange(false) && tracking) { say("pretend camera: tracking off"); tracking = false; trackEnd = now(); }
+    if (tracking) { std::lock_guard<std::mutex> l(boxMu); trackAt = now(); const double t = now() - fakeT; trackBox = {true, fakeAt.x + .06 * sin(t), fakeAt.y + .03 * sin(t * 1.7), .05, .0889}; }
+    if (camNow[ISO] < 0) { std::lock_guard<std::mutex> l(listMu); allowed[ISO] = {0xFFFFFF, 500, 640, 800, 1000, 1250, 1600, 2000, 2500, 3200, 4000, 5000, 6400, 8000, 10000, 12800, 16000, 20000, 25600, 32000}; allowed[SHUTTER].clear(); for (int d : {4, 5, 6, 8, 10, 13, 15, 20, 25, 30, 40, 50, 60, 80, 100, 125, 160, 200, 250, 320, 400, 500, 640, 800, 1000, 1250, 1600, 2000, 2500, 3200, 4000}) allowed[SHUTTER].push_back(1 << 16 | d); camNow[ISO] = 640; camNow[SHUTTER] = 1 << 16 | 160; camNow[FSTOP] = 140; camNow[FOCUS] = 32772; camNow[FOCUSPOS] = 40; if (atoi(getenv("RAWCAM_FAKE")) != 2) { camNow[AREA] = AREA_WIDE; camNow[ZOOM] = 1000; zoneCan = !getenv("RAWCAM_OLDPLUGIN"); zoneNow = 5; allowed[AREA] = {AREA_WIDE, AREA_ZONE, SPOT_L, 0x202, 0x206}; } camNow[BATTERY] = 42; bodyC10 = 384; cellC10 = 301; liveSince = now() - 4980; }
+    for (int k : {ISO, SHUTTER, FSTOP, FOCUS, ZOOM, AREA}) if (camWant[k] >= 0) { say("pretend camera: %d -> %lld", k, camWant[k].load()); camNow[k] = camWant[k].load(); camWant[k] = -1; } int m = focusMove.exchange(0); if (m) { say("pretend camera: focus %+d", m); camNow[FOCUSPOS] = std::max<int64_t>(0, std::min<int64_t>(100, camNow[FOCUSPOS] + m)); }
+}
+- (void)drawFrames {      // the camera's focus frames on the picture: while the Focus page is open, for a moment after a click, and always while it tracks
+    const bool open = (win && visible && page == 0 && [param isEqual:@"focus"]) || now() - spotAt < 3; framesOpen = open || now() - framesAsked < 5; [screen frames:open || tracking || trackWait || trackBox.on ? [self focusFrames] : @[]];
+    const bool on = (tracking || trackWait) && !screen.hidden; if (cancelBtn.hidden == on) cancelBtn.hidden = !on; if (on) { const NSRect r = [screen picRect]; const CGFloat w = 154; NSRect q = NSMakeRect(round(screen.frame.origin.x + NSMidX(r) - w / 2), round(screen.frame.size.height - 54 - 46), w, 38); if (!meter.hidden && NSIntersectsRect(q, NSInsetRect(meter.frame, -6, -2))) q.origin.y = meter.frame.origin.y - 8 - q.size.height; if (!NSEqualRects(cancelBtn.frame, q)) cancelBtn.frame = q; }      // just above the temperature, or above the sound meter when there is no room beside it
 }
 - (void)tick {
     static bool fake = NSProcessInfo.processInfo.environment[@"RAWCAM_FAKE"] != nil; if (fake) [self fakeCamera];
+    if (meter && shared.way != ONLY && meter.hidden != (![set[@"meter"] intValue] || now() - ears.heard > 1.5)) [self placeMeter];
+    if (screen) [self drawFrames];
     if (kindOff.exchange(false)) { std::string why; { std::lock_guard<std::mutex> l(noteMu); why = fullNote; } [self rawKind:PACKED]; std::lock_guard<std::mutex> l(noteMu); fullNote = why; }      // the camera part gave up on full or wide RAW
     static int fits = PACKED; if (fits != kindNow) { fits = kindNow; [self latencyFits]; }
     if (win) [self readCommand];
@@ -1564,7 +1766,7 @@ const bool af = cam == FOCUS && ![self manualFocus]; reel.middle = none ? @"Off"
         int cam = [self camOf:param];
         if (page == 0 && cam >= 0) {      // follow the dials on the camera
             if (cam != FOCUS && [self options:cam] != shownOptions) [self loadParam]; bool idle = !wheel.busy && !strip.busy && !camTimer && now() - touched > 1.5;
-            if (cam == FOCUS) { [self dialOnOff]; strip.dot = [self manualFocus]; if (!strip.busy && fabs(strip.pos - [self manualFocus]) > .01) [strip glideTo:[self manualFocus] tell:false]; } else if (idle && fabs(wheel.pos - [self posNow]) > .01) { wheel.pos = [self posNow]; [self syncStrip]; } [self drawNumber];
+            if (cam == FOCUS) { [self dialOnOff]; const int k = [self focusKind]; strip.dot = k; if (!strip.busy && fabs(strip.pos - k) > .01) [strip glideTo:k tell:false]; const double at = fmax(0, camNow[FOCUSPOS].load()); if (!reel.busy && fabs(reel.pos - at) > .01) [reel glideTo:at tell:false]; } else if (idle && fabs(wheel.pos - [self posNow]) > .01) { wheel.pos = [self posNow]; [self syncStrip]; } [self drawNumber];      // in Focus the numbers go where the lens is
         }
         if (page == 4) [self drawModes];
         if (page == 4) {
@@ -1574,15 +1776,17 @@ const bool af = cam == FOCUS && ![self manualFocus]; reel.middle = none ? @"Off"
         }
         [codeBox speed:o1 > 0 ? gpuMs.load() : 0]; NSDate *d = [self codeDate]; if (d && ![d isEqual:shaderDate]) [self reload:nil];      // changed in another editor
     }
+    static double camAt = 0; if (t - camAt >= 1) { camAt = t; [self camTick]; }
     static int c = 0; if (++c % 20 == 0) say("%s  |  camera %.1f fps, out %.1f fps  |  lost %u  |  picture %d frames old, Mac needs %.0f ms (graphics %.1f)  |  OBS %s%s", st.c_str(), cam_, out, lostSeq.load(), old, lagMs.load(), gpuMs.load(), syphon.hasClients ? "connected" : "not connected", kindNow == FULLRAW ? "  |  full RAW" : kindNow == FASTW ? "  |  60, no recording" : kindNow == FAST ? "  |  60 mode" : kindNow == WIDE ? following ? "  |  wide RAW, following" : "  |  wide RAW" : "");
 }
 - (void)windowDidChangeOcclusionState:(NSNotification *)n { if (!NSProcessInfo.processInfo.environment[@"RAWCAM_TEST"]) visible = (win.occlusionState & NSWindowOcclusionStateVisible) != 0; }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)a { return NO; }       // closing the window must not cut the stream
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)a hasVisibleWindows:(BOOL)f { [win makeKeyAndOrderFront:nil]; return YES; }
 - (void)applicationWillTerminate:(NSNotification *)n {
-    quitting = true; remote.stop(); [codeBox keepDraft]; if (saveTimer) [self save]; if (usb.joinable()) usb.join(); if (pic.joinable()) pic.join(); [syphon stop];
+    quitting = true; camOut.want = false; camOut.changeNow(); ears.stop(); remote.stop(); [codeBox keepDraft]; if (saveTimer) [self save]; if (usb.joinable()) usb.join(); if (pic.joinable()) pic.join(); usleep(80000); [syphon stop];      // the last picture may still be on its way to OBS: Syphon crashes when it is stopped in that moment
 }
 #include "remote_app.h"
+#include "camout_app.h"
 @end
 
 int main(int argc, char **argv) {

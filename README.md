@@ -11,7 +11,7 @@
 
 <p align="center">
   <b>Not HDMI. No capture card. One USB-C cable, live into OBS on the Mac.</b><br>
-  Real-time LUTs, and a remote control for the camera on your Mac, iPhone and iPad.
+  Real-time LUTs, focus where you click, and a remote control on your Mac, iPhone and iPad.
 </p>
 
 <p align="center">
@@ -25,9 +25,9 @@
 <br>
 
 <p align="center">
-  <img src="docs/demo.webp" width="620" alt="RawCam in action: turning the ISO dial, changing the warmth, clicking through LUTs and bending the tone curve on the live picture">
+  <img src="docs/demo.webp" width="620" alt="RawCam in action: turning the ISO dial, moving the focus with a click, opening the glass button bar, clicking through LUTs and bending the tone curve on the live picture">
 </p>
-<p align="center"><i>The real app. It plays a made-up test clip here.</i></p>
+<p align="center"><i>The real app. It plays a made-up test clip and pretend sound here.</i></p>
 
 > [!IMPORTANT]
 > RawCam needs a free plugin on the camera. The plugin is not from Sony, it changes files on the camera, and you use it at your own risk. I tested it on **one** ZV-E10 and **one** Mac. 60 fps needs the changed plugin from [this page](plugin), the normal one gives 30. Please read [Good to know](docs/good-to-know.md) first.
@@ -37,14 +37,17 @@
 <p>
 <picture>
   <source media="(max-width: 600px)" srcset="docs/features-phone.webp">
-  <img src="docs/features.webp" width="100%" alt="60 pictures per second, real-time LUTs, tone curve and knobs, the app on iPhone and iPad, RAW over USB-C straight into OBS, without HDMI and without a capture card">
+  <img src="docs/features.webp" width="100%" alt="60 pictures per second, real-time LUTs, tone curve and knobs, the app on iPhone and iPad, RAW over USB-C straight into OBS without HDMI and without a capture card, focus where you click, a camera for video calls, one glass icon for every button, and the camera's sound">
 </picture>
 </p>
 
 * **RAW over USB-C, not HDMI.** The camera sends what the sensor sees, 2016 x 1134 pixels, live. The Mac makes the picture, not the camera.
-* **60 fps over USB-C.** 40 minutes in one piece on my camera: 144,606 pictures, 0 lost. (60 needs [one more change to the plugin](plugin). Without it you get 30.)
+* **60 fps over USB-C.** About 9 hours in one piece on my camera, 0 pictures lost. (60 needs [one more change to the plugin](plugin). Without it you get 30.)
 * **Real-time LUTs.** Your own `.cube` files, with folders, favorites and a strength slider.
 * **A remote for the camera.** ISO, shutter, f-stop and focus change on the ZV-E10 itself, and the picture keeps running.
+* **Focus where you click.** The camera's own focus areas (Wide, Zone, Flexible Spot) and its own tracking, on the live picture. Click to move the Zone, double-click to track something. (Moving the Zone needs [the changed plugin](plugin).)
+* **A camera for video calls.** FaceTime and other apps can use the picture, in 16:9 or 9:16.
+* **Sound.** The camera's microphone comes over the same cable, with a level meter on the picture.
 * **On your iPhone and iPad.** Scan a code, and Safari opens the whole app. No App Store, no account, no cloud.
 * **Tone curve, noise filter, neon glow and looks** you can save and bring back with one click.
 * **Straight into OBS** as a source, with the color already done.
@@ -60,7 +63,7 @@
 | What arrives | compressed (MJPEG) | finished by the camera | **RAW from the sensor** |
 | Real-time LUTs | in OBS | in OBS | **in the app, made from the RAW** |
 | Change the camera from the Mac while you are live | no | no | **yes** |
-| Sound | yes | yes | no |
+| Sound | yes | yes | yes, [with one more step](docs/guide.md#sound) |
 | Changes the camera | no | no | yes, a plugin |
 
 <sub>Sony's numbers are from the <a href="https://helpguide.sony.net/ilc/2070/v1/en/contents/TP1000201566.html">ZV-E10 Help Guide</a>.</sub>
@@ -86,14 +89,14 @@ open RawCam.app
 
 **4. In OBS**, add a **Syphon Client** source and pick **RawCam**. Done.
 
-The [full guide](docs/guide.md) has every step, 60 fps, LUTs, and the iPhone and iPad. **No camera here?** You can [try RawCam with a made-up clip](docs/guide.md#try-it-without-a-camera).
+The [full guide](docs/guide.md) has every step, 60 fps, focus, LUTs, video calls, and the iPhone and iPad. **No camera here?** You can [try RawCam with a made-up clip](docs/guide.md#try-it-without-a-camera).
 
 ## Questions
 
 <details>
 <summary><b>Can I use the Sony ZV-E10 as a webcam on a Mac?</b></summary><br>
 
-Yes. RawCam sends the picture to OBS. Press **Start Virtual Camera** there, and the ZV-E10 shows up as a normal webcam in other apps. I use it like that for TikTok LIVE Studio.
+Yes. Point at the glass icon on the live picture, press **FaceTime** and pick 16:9 or 9:16. In the other app, choose the camera **OBS Virtual Camera**: that is the camera OBS installs on your Mac, and RawCam feeds it while OBS is closed. While OBS is open, use OBS's own **Start Virtual Camera**. [More in the guide](docs/guide.md#a-camera-for-facetime-and-other-apps)
 </details>
 
 <details>

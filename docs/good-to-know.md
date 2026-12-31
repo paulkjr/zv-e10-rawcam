@@ -8,16 +8,18 @@
 * Everything here was tested on **one** ZV-E10 (firmware 2.03) and **one** Mac (M1 Pro).
 * On firmware 2.03 there is no full backup of the camera to go back to.
 * **Never set the 120p movie settings while RAW runs.** My camera most likely crashed from it.
-* **A long stream of several hours is not tested yet.** My longest run in one piece was 40 minutes. Have a second camera or scene ready.
+* **A real live of several hours is not tested yet.** My longest run was about 9 hours in one piece at 60 with 0 lost pictures, but at night, without a stream. Have a second camera or scene ready.
+* **USB powers the camera, but not fully.** In those 9 hours the battery went from 93% to 72%.
 
 ## What it cannot do
 
 * **HDMI is black** while the camera is in this mode. The camera does that, not the app. So you use USB **or** HDMI.
-* **No sound.** This is only the picture.
+* **Sound needs one more step.** The camera's microphone arrives, but OBS and video calls only get it through a virtual microphone. [How](guide.md#sound)
+* **The camera for other apps is called "OBS Virtual Camera"**, not RawCam, and it needs OBS on the Mac.
 * **No 4K.** 2016 x 1134 at 30 or 60, a little more than full HD.
 * **60 is always Sony's compressed RAW.** Full RAW, Wide and Follow me work at 30.
-* **Try-outs, not finished:** *Wide* (3:2) with *Follow me*, where the picture follows you when you walk, and *click to focus*. Follow me was only tested with recorded clips, and click to focus is switched off.
-* **Moving the focus by hand from the Mac** is built in, but not tested with the camera yet.
+* **Focus:** the size of the Zone and the sizes S and M of the Flexible Spot stay on the camera. Moving the Zone makes a few pictures come late (up to about 90 milliseconds), none get lost.
+* **Try-out, not finished:** *Wide RAW* (3:2) with *Follow me*, where the picture follows you when you walk. I only tested it with recorded clips.
 
 ## What it does with your camera
 

@@ -45,6 +45,7 @@ static RGB okieScale(double t) {
     static const RGB c0 = {20, 70, 190}, c1 = {45, 130, 255}, c2 = {255, 150, 45}, c3 = {255, 45, 85};
     return t <= .4 ? mixc(c0, c1, t / .4) : t <= .6 ? mixc(c1, c2, (t - .4) / .2) : mixc(c2, c3, (t - .6) / .4);
 }
+static double zoomOf(NSView *v) { return fabs([v convertSize:NSMakeSize(1, 1) fromView:nil].width); }      // the controls are drawn smaller in a small window
 static void tock() { [NSHapticFeedbackManager.defaultPerformer performFeedbackPattern:NSHapticFeedbackPatternAlignment performanceTime:NSHapticFeedbackPerformanceTimeNow]; }
 
 // ---------------------------------------------------------------- plain boxes and buttons
@@ -243,10 +244,13 @@ static double phi(double x) { return .5 * (1 + erf(x / M_SQRT2)); }
 //      A long row scrolls (chosen word at the left, the rest fades out). A row that fits stands still: no word ever leaves (AUTO / MANUAL).
 @interface Strip : Mover
 @property (nonatomic) NSArray<NSString *> *items; @property (nonatomic) NSInteger dot; @property (nonatomic) CGFloat big, small, gap;
+- (void)fit;
 @end
-@implementation Strip { std::vector<float> w0, w1; double lastX, downX; bool dragged; CAGradientLayer *fade; }
+@implementation Strip { std::vector<float> w0, w1; double lastX, downX; bool dragged, fits; CAGradientLayer *fade; }
 - (instancetype)initWithFrame:(NSRect)f { self = [super initWithFrame:f]; self.wantsLayer = YES; _dot = -1; _big = 19; _small = 14; _gap = 24; fade = [CAGradientLayer layer]; fade.startPoint = CGPointMake(0, .5); fade.endPoint = CGPointMake(1, .5); self.layer.mask = fade; return self; }
 - (void)setItems:(NSArray<NSString *> *)a { if ([_items isEqual:a]) return; _items = a; w0.assign(a.count, -1); w1.assign(a.count, -1); self.count = a.count ? a.count - 1 : 0; [self place]; }
+- (void)setFrameSize:(NSSize)s { const bool other = s.width != self.frame.size.width; [super setFrameSize:s]; if (fits && other) [self fit]; }
+- (void)fit { fits = true; double b = 19, s = 14, g = 24; for (int k = 0; k < 8; k++) { _big = b; _small = s; _gap = g; w0.assign(_items.count, -1); w1.assign(_items.count, -1); if (!self.bounds.size.width || [self still]) break; b *= .95; s *= .95; g *= .84; } [self place]; }      // all words side by side: smaller, never cut off
 - (bool)still { double x = 1; for (NSInteger i = 0; i < (NSInteger)_items.count; i++) { [self width:i]; x += w1[i] + (i ? _gap : 0); } return _items.count && x <= self.bounds.size.width; }
 - (void)setDot:(NSInteger)d { if (d == _dot) return; _dot = d; self.needsDisplay = YES; }
 - (NSDictionary *)style:(double)t { return @{NSFontAttributeName: [NSFont systemFontOfSize:self.small + (self.big - self.small) * t weight:t > .5 ? NSFontWeightBold : NSFontWeightSemibold], NSKernAttributeName: @((self.small + (self.big - self.small) * t) * (.14 - .02 * t)), NSForegroundColorAttributeName: white(.38 + .62 * t)}; }
@@ -267,7 +271,7 @@ static double phi(double x) { return .5 * (1 + erf(x / M_SQRT2)); }
 }
 - (double)perPixel { NSInteger i = MIN((NSInteger)self.items.count - 1, MAX(0, (NSInteger)floor(self.pos))); return self.items.count ? ([self still] ? -1 : 1) / ([self width:i] + _gap) : 0; }      // standing still: the light follows the finger
 - (void)mouseDown:(NSEvent *)e { [self grab]; lastX = downX = e.locationInWindow.x; dragged = false; }
-- (void)mouseDragged:(NSEvent *)e { double x = e.locationInWindow.x; if (!dragged && fabs(x - downX) < 4) return; dragged = true; [self nudge:(lastX - x) * [self perPixel]]; lastX = x; }
+- (void)mouseDragged:(NSEvent *)e { double x = e.locationInWindow.x; if (!dragged && fabs(x - downX) < 4) return; dragged = true; [self nudge:(lastX - x) * [self perPixel] * zoomOf(self)]; lastX = x; }
 - (void)mouseUp:(NSEvent *)e {
     if (dragged) { [self letGo]; return; } double px = [self convertPoint:e.locationInWindow fromView:nil].x; __block NSInteger hit = -1;
     [self each:^(NSInteger i, double x, double w, BOOL *stop) { if (px >= x - _gap / 2 && px < x + w + _gap / 2) { hit = i; *stop = YES; } }]; [self glideTo:hit >= 0 ? hit : round(self.pos) tell:true];
@@ -318,7 +322,7 @@ static const CGFloat ROW = 52, SMALL = 30;
 - (double)perPixel { return 1.0 / 62; }
 - (NSInteger)hit:(CGFloat)y { NSInteger best = lround(self.pos); CGFloat far = 1e9; for (NSInteger i = MAX(0, (NSInteger)self.pos - 8); i < (NSInteger)self.items.count && i < self.pos + 9; i++) { CGFloat q = fabs([self yOf:i - self.pos] - y); if (q < far) { far = q; best = i; } } return best; }
 - (void)mouseDown:(NSEvent *)e { [self grab]; lastY = downY = e.locationInWindow.y; dragged = false; }
-- (void)mouseDragged:(NSEvent *)e { double y = e.locationInWindow.y; if (!dragged && fabs(y - downY) < 4) return; dragged = true; [self nudge:(y - lastY) * [self perPixel]]; lastY = y; }
+- (void)mouseDragged:(NSEvent *)e { double y = e.locationInWindow.y; if (!dragged && fabs(y - downY) < 4) return; dragged = true; [self nudge:(y - lastY) * [self perPixel] * zoomOf(self)]; lastY = y; }
 - (void)mouseUp:(NSEvent *)e { if (dragged) { [self letGo]; return; } [self glideTo:[self hit:[self convertPoint:e.locationInWindow fromView:nil].y] tell:true]; }
 - (void)scrollWheel:(NSEvent *)e { [self rolled:e.hasPreciseScrollingDeltas ? -e.scrollingDeltaY * [self perPixel] : (e.scrollingDeltaY > 0 ? -1 : e.scrollingDeltaY < 0 ? 1 : 0) event:e]; }
 - (BOOL)isAccessibilityElement { return YES; }
@@ -518,6 +522,40 @@ static const CGFloat ROWH = 42, ROWSTEP = 44;
 @end
 
 // ---------------------------------------------------------------- small numbers on the picture (temperature, time): icon and text side by side on dark glass
+// ---- The level of the camera's microphone as small LED blocks, left and right channel. Lying: white, amber, red with the
+// highest number beside it. Standing: green, amber, red. A click changes between the two. Amber from -12 dB, red from -4 (lying) or -3 dB (standing).
+@interface Leds : NSView
+@property (nonatomic) bool standing; @property (copy) void (^tapped)(void); @property (copy) void (^level)(float *two);      // level = the loudest since the last call, 0 to 1
+- (NSSize)size;
+@end
+@implementation Leds { CADisplayLink *link; double now_[2], top[2], topAt[2], last, best, bestAt; int lit[2], dot[2]; NSString *number; }
+- (BOOL)isFlipped { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+- (int)many { return self.standing ? 20 : 28; }
+- (double)step { return self.standing ? 3 : 2; }      // dB per block
+- (NSSize)size { return self.standing ? NSMakeSize(42, 20 * 6 + 28) : NSMakeSize(28 * 7 + 72, 32); }
+- (void)setStanding:(bool)s { _standing = s; lit[0] = -1; self.needsDisplay = YES; }
+- (void)viewDidMoveToWindow { if (self.window && !link) { link = [self displayLinkWithTarget:self selector:@selector(frame:)]; link.preferredFrameRateRange = CAFrameRateRangeMake(20, 30, 30); [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes]; } }
+- (void)frame:(CADisplayLink *)l {
+    if (self.hidden) return; float v[2] = {0, 0}; if (self.level) self.level(v); const double t = CACurrentMediaTime(), d = fmin(.2, t - last); last = t; bool new_ = false; if (t - bestAt > 2) best = -99;
+    for (int c = 0; c < 2; c++) {
+        const double db = v[c] > 1e-5 ? 20 * log10(v[c]) : -99; now_[c] = fmax(db, now_[c] - 26 * d); if (db >= top[c]) { top[c] = db; topAt[c] = t; } else if (t - topAt[c] > 1.2) top[c] = fmax(now_[c], top[c] - 30 * d); if (db > best) { best = db; bestAt = t; }      // up at once, down slowly; the highest block stays a moment
+        auto blocks = [&](double x) { return (int)fmax(0, fmin([self many], ceil([self many] + x / [self step] - 1e-6))); }; const int a = blocks(now_[c]), b = blocks(top[c]); new_ |= a != lit[c] || b != dot[c]; lit[c] = a; dot[c] = b;
+    }
+    NSString *n = best < -56 ? @"–" : round(best) >= 0 ? @"0" : [NSString stringWithFormat:@"%.0f", round(best)]; if (![n isEqual:number]) { number = n; new_ = true; } if (new_) self.needsDisplay = YES;
+}
+- (NSColor *)color:(int)k on:(bool)on { const double db = (k + 1 - [self many]) * [self step]; const bool red = db > (self.standing ? -3 : -4), amber = db > -12; NSColor *c = red ? rgb(0xFF4A3D) : amber ? rgb(0xFFA62B) : self.standing ? rgb(0x2BE56E) : rgb(0xF4F1EC); return on ? c : [c colorWithAlphaComponent:red ? .2 : .13]; }
+- (void)drawRect:(NSRect)r {
+    const bool s = self.standing; const NSSize z = self.bounds.size; [rgb(0x141210, .55) setFill]; [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:s ? 13 : 16 yRadius:s ? 13 : 16] fill]; NSDictionary *w = @{NSFontAttributeName: [NSFont systemFontOfSize:7.5 weight:NSFontWeightBold], NSForegroundColorAttributeName: white(.6)};
+    for (int c = 0; c < 2; c++) {
+        for (int k = 0; k < [self many]; k++) { [[self color:k on:k < lit[c] || k == dot[c] - 1] setFill]; NSRectFillUsingOperation(s ? NSMakeRect(9 + c * 13, z.height - 21 - k * 6, 11, 4.5) : NSMakeRect(25 + k * 7, 9 + c * 8, 5.5, 5.5), NSCompositingOperationSourceOver); }
+        NSString *n = c ? @"R" : @"L"; const CGFloat nw = [n sizeWithAttributes:w].width; [n drawAtPoint:s ? NSMakePoint(9 + c * 13 + (11 - nw) / 2, z.height - 15) : NSMakePoint(13, 7 + c * 8) withAttributes:w];
+    }
+    if (!s && number) { NSDictionary *a = @{NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightSemibold], NSForegroundColorAttributeName: best > -4 ? rgb(0xFF5A4D) : best > -12 ? rgb(0xFFB46A) : white(.8)}; const CGFloat nw = [number sizeWithAttributes:a].width; [number drawAtPoint:NSMakePoint(z.width - 14 - nw, 8.5) withAttributes:a]; }
+}
+- (void)mouseDown:(NSEvent *)e { if (self.tapped) self.tapped(); }
+@end
 @interface Gauge : NSView
 @property (nonatomic) NSArray<NSArray *> *items; @property (nonatomic) int heat; @property (copy) void (^tapped)(void);      // item = icon, text, 0 fine / 1 warm / 2 hot
 - (CGFloat)fit:(CGFloat)room;

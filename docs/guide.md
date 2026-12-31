@@ -71,6 +71,34 @@ Leave the app in this folder. It keeps your settings, looks and photos next to i
 
 If the source stays black after you restart RawCam, open it and pick RawCam again. Closing the RawCam window does **not** stop the picture. Quit (Cmd + Q) stops it and frees the camera.
 
+## Focus
+
+Open the camera page and press **Focus**. The names and icons are the camera's own.
+
+* **Wide:** the camera looks everywhere. Click on something, and the camera's own tracking follows it.
+* **Zone:** nine places. One click moves the Zone there, a double-click starts the tracking. The arrows, pulling, and two fingers on the touchpad move it too. *Moving the Zone needs [the changed plugin](../plugin), version 0.4.0.*
+* **Flexible Spot:** a small frame. A click puts it there, two fingers move it.
+* **Tracking Cancel** ends the tracking. Right after it the camera takes no new click for 3 to 4 seconds. RawCam waits and then sends yours.
+* **Manual Focus:** the wheel and the + and - buttons.
+
+On the iPhone and iPad, tap and double-tap do the same.
+
+## A camera for FaceTime and other apps
+
+1. Open OBS one time and press **Start Virtual Camera**. This puts OBS's camera on your Mac. Then quit OBS.
+2. In RawCam, point at the glass icon on the live picture, press **FaceTime** and pick **16:9** or **9:16**.
+3. In the other app, choose the camera **OBS Virtual Camera**. (That name comes from OBS. A camera with RawCam's own name needs a paid Apple developer account.)
+
+16:9 fits almost every app. 9:16 is only for apps that take an upright camera. While OBS is open, the camera belongs to OBS, and RawCam takes over again when you quit it.
+
+## Sound
+
+The camera's microphone comes over the same USB-C cable. You see it as a small **level meter** on the live picture. Click the meter to turn it upright, and hide it with the eye button.
+
+To hear it or use it in another app, press **FaceTime** and pick an output behind **Sound**. For a video call or OBS, that has to be a virtual microphone like [BlackHole](https://github.com/ExistentialAudio/BlackHole). Pick it in RawCam and also in the other app.
+
+*At 30 this works with the maker's plugin. At 60 it needs [the changed plugin](../plugin), version 0.4.0.*
+
 ## RawCam on your iPhone and iPad
 
 RawCam on the Mac serves the page itself, and Safari opens it. No app to install, no account.

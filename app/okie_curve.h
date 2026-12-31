@@ -60,7 +60,7 @@ kernel void peek(texture2d<float, access::read> in [[texture(0)]], device uchar4
 {
     out[g.y * w + g.x] = uchar4(uchar3(clamp(in.read(g * 6 + 3 + uint2(0, top)).rgb, 0.0f, 1.0f) * 255.0f + 0.5f), 255);
 }
-// Follow me: a small, brighter copy of the whole wide picture, to look for him
+// Follow me: a small, brighter copy of the whole wide picture, to look for the person
 // S-Log3 / S-Gamut3.Cine (what RawCam makes) -> another picture mode, like the picture profiles in the camera. m0 to m2 = colour space, a and b = shape of the two Cine curves
 struct Mode { float4 m0, m1, m2; float a, b; uint gamma, pad; };
 kernel void picturemode(texture2d<float, access::read> in [[texture(0)]], texture2d<float, access::write> out [[texture(1)]], constant Mode &M [[buffer(1)]], uint2 g [[thread_position_in_grid]])
