@@ -12698,7 +12698,7 @@ index e1b821d..4a7b2e6 100644
                                       bool *out_active);
  void      zvp_ui_fb_reset_state(void);
 diff --git a/src/ui/zvp_ui_shell.c b/src/ui/zvp_ui_shell.c
-index d969248..fb7541a 100644
+index d969248..007c783 100644
 --- a/src/ui/zvp_ui_shell.c
 +++ b/src/ui/zvp_ui_shell.c
 @@ -1,4 +1,5 @@
@@ -12729,7 +12729,7 @@ index d969248..fb7541a 100644
          if (k_page_ops[i]) {
              s_vis_pages[s_vis_page_cnt++] = (zvp_ui_page_t)i;
          }
-@@ -51,24 +58,123 @@ static zvp_ui_page_t default_vis_page(void)
+@@ -51,24 +58,125 @@ static zvp_ui_page_t default_vis_page(void)
      return (s_vis_page_cnt > 0) ? s_vis_pages[0] : ZVP_PAGE_CONTROL;
  }
  
@@ -12746,6 +12746,7 @@ index d969248..fb7541a 100644
 +static int32_t s_strip_at, s_strip_goal;      /* 256 = one word */
 +static uint8_t s_strip_font[ZVP_PAGE_COUNT];
 +static lv_timer_t *s_strip_timer;
++static bool s_strip_new;                     /* just built: the words are not in their places yet */
 +
 +static int strip_word(int k)
 +{
@@ -12831,7 +12832,8 @@ index d969248..fb7541a 100644
 +    if (d < 0) d += n * 256;
 +    if (d >= n * 128) d -= n * 256;
 +    s_strip_goal = s_strip_at + d;
-+    if (!rt || !rt->input.menu_visible || !s_strip_timer) {
++    if (s_strip_new || !rt || !rt->input.menu_visible || !s_strip_timer) {
++        s_strip_new = false;
 +        s_strip_at = s_strip_goal = v * 256;
 +        if (s_strip_timer) lv_timer_pause(s_strip_timer);
 +        strip_draw(ui);
@@ -12860,7 +12862,7 @@ index d969248..fb7541a 100644
  }
  
  static void on_tab_clicked(lv_event_t *e)
-@@ -109,6 +215,9 @@ void zvp_ui_shell_set_submode(zvp_ui_t *ui, bool in_subpage)
+@@ -109,6 +217,9 @@ void zvp_ui_shell_set_submode(zvp_ui_t *ui, bool in_subpage)
          zvp_ui_set_hidden_if_changed(ui->m1_topbar, false);
          zvp_ui_set_pos_if_changed(ui->m1_body, 0, 56);
          zvp_ui_set_size_if_changed(ui->m1_body, ZVP_SCREEN_WIDTH, 372);
@@ -12870,7 +12872,7 @@ index d969248..fb7541a 100644
      }
  }
  
-@@ -130,6 +239,9 @@ void zvp_ui_set_workbench_active(zvp_ui_t *ui, bool active)
+@@ -130,6 +241,9 @@ void zvp_ui_set_workbench_active(zvp_ui_t *ui, bool active)
          zvp_ui_set_hidden_if_changed(ui->m1_shell, (!menu_open || active));
      }
      zvp_ui_sync_overlay(ui);
@@ -12880,7 +12882,7 @@ index d969248..fb7541a 100644
  }
  
  void zvp_ui_shell_focus_active_tab(zvp_ui_t *ui)
-@@ -168,6 +280,7 @@ void zvp_ui_build(zvp_ui_t *ui)
+@@ -168,6 +282,7 @@ void zvp_ui_build(zvp_ui_t *ui)
          ZVP_TR("工具", "Tools", "Công", "ツール", "เครื่องมือ", "Alat", "工具"),
          ZVP_TR("操控", "Control", "Phím", "操作", "ควบคุม", "Kontrol", "操控"),
          ZVP_TR("系统", "System", "Hệ", "システム", "ระบบ", "Sistem", "系統"),
@@ -12888,7 +12890,7 @@ index d969248..fb7541a 100644
      };
  
      s_submode = false;
-@@ -204,14 +317,6 @@ void zvp_ui_build(zvp_ui_t *ui)
+@@ -204,14 +319,6 @@ void zvp_ui_build(zvp_ui_t *ui)
      lv_obj_set_style_shadow_width(ui->m1_topbar, 0, 0);
      lv_obj_clear_flag(ui->m1_topbar, LV_OBJ_FLAG_SCROLLABLE);
  
@@ -12903,7 +12905,7 @@ index d969248..fb7541a 100644
      init_vis_pages();
      int tab_w = (s_vis_page_cnt <= 3) ? 140 : ((s_vis_page_cnt == 4) ? 120 : 100);
      int tab_step = (s_vis_page_cnt <= 3) ? 148 : ((s_vis_page_cnt == 4) ? 124 : 102);
-@@ -222,49 +327,62 @@ void zvp_ui_build(zvp_ui_t *ui)
+@@ -222,49 +329,63 @@ void zvp_ui_build(zvp_ui_t *ui)
          ui->tab_inds[i] = NULL;
      }
  
@@ -12980,6 +12982,7 @@ index d969248..fb7541a 100644
 +    lv_obj_set_pos(dot, STRIP_CX - 3, 40);
 +    lv_obj_move_foreground(dot);
 +    s_strip_at = s_strip_goal = 0;
++    s_strip_new = true;
 +    s_strip_timer = lv_timer_create(strip_tick, 33, ui);
 +    if (s_strip_timer) lv_timer_pause(s_strip_timer);
 +#else
@@ -12998,7 +13001,7 @@ index d969248..fb7541a 100644
  
      /* Bento / 子页主体区 (0, 56, 640, 372) */
      ui->m1_body = lv_obj_create(ui->m1_shell);
-@@ -601,10 +719,20 @@ void zvp_ui_sync_overlay(zvp_ui_t *ui)
+@@ -601,10 +722,20 @@ void zvp_ui_sync_overlay(zvp_ui_t *ui)
      bool show_lut_badge = false;
  #endif
  
@@ -13020,7 +13023,7 @@ index d969248..fb7541a 100644
      static bool s_was_overlay = false;
  
      if (need_overlay || show_dial) {
-@@ -619,7 +747,7 @@ void zvp_ui_sync_overlay(zvp_ui_t *ui)
+@@ -619,7 +750,7 @@ void zvp_ui_sync_overlay(zvp_ui_t *ui)
                      show_lut_badge) {
                      zvp_ui_build(ui);
  #if ZVP_FEAT_PB_FOCUS
@@ -13029,7 +13032,7 @@ index d969248..fb7541a 100644
                      zvp_ui_overlay_pb_focus_build(ui, lv_screen_active());
  #endif
                  } else {
-@@ -627,6 +755,12 @@ void zvp_ui_sync_overlay(zvp_ui_t *ui)
+@@ -627,6 +758,12 @@ void zvp_ui_sync_overlay(zvp_ui_t *ui)
                      ensure_overlay_root(ui);
                  }
              }
@@ -13042,7 +13045,7 @@ index d969248..fb7541a 100644
              if (ui->built) {
                  if (ui->m1_shell) {
                      zvp_ui_set_hidden_if_changed(ui->m1_shell, (!show_menu || ui->workbench_mode));
-@@ -737,6 +871,7 @@ void zvp_ui_sync_overlay(zvp_ui_t *ui)
+@@ -737,6 +874,7 @@ void zvp_ui_sync_overlay(zvp_ui_t *ui)
                                    ZVP_POSE_PICKER_X, ZVP_POSE_PICKER_Y,
                                    ZVP_POSE_PICKER_W, ZVP_POSE_PICKER_H);
  #endif

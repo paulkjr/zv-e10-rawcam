@@ -138,7 +138,7 @@ function loop(t) {
 /* ---- start */
 async function start() {
   const r = await fetch("camera.wasm"); if (!r.ok) throw Error("file " + r.status);
-  const all = 2047218, parts = []; let n = 0; if (r.body) { const rd = r.body.getReader(); for (;;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); n += value.length; $("bar").value = Math.min(1, n / all); } } else parts.push(new Uint8Array(await r.arrayBuffer()));
+  const all = 2047251, parts = []; let n = 0; if (r.body) { const rd = r.body.getReader(); for (;;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); n += value.length; $("bar").value = Math.min(1, n / all); } } else parts.push(new Uint8Array(await r.arrayBuffer()));
   const bytes = new Uint8Array(await new Blob(parts).arrayBuffer()), m = await WebAssembly.compile(bytes), dec = new TextDecoder(), env = {}; let mem;
   for (const { name } of WebAssembly.Module.imports(m)) env[name] = name === "js_log" ? (p, l) => { if (window.camlog) console.log(dec.decode(new Uint8Array(mem.buffer, p, l))); } : name === "missing" ? () => {} : name.startsWith("fmod") ? (a, b) => a % b : Math[name] || Math[name.replace(/f$/, "")];
   const x = (await WebAssembly.instantiate(m, { env })).exports; mem = x.memory; x.demo_boot(); cam = x; screen = new Uint16Array(mem.buffer, x.demo_screen(), W * H);
