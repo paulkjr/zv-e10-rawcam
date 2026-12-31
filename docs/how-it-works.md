@@ -2,7 +2,7 @@
 
 [← Back to RawCam](../README.md)
 
-`camera sensor → plugin → USB → RawCam (Metal) → Syphon → OBS`
+`camera sensor → plugin → USB-C → RawCam (Metal) → Syphon → OBS`
 
 * **USB:** the plugin's own commands (`0x9F01` to `0x9F09`) for the picture, `0x9F0A`, `0x9F0E` and `0x9F0F` of the changed plugin for temperature, 60 and the speed, Sony's normal PC Remote commands for the settings. All of it is in [`RawCam.mm`](../app/RawCam.mm).
 * **Picture:** unpack Sony's RAW, noise filter over time, make colors out of the sensor dots, white balance, S-Gamut3.Cine and S-Log3, your LUT, tone curve, glow. All in 16-bit or 32-bit numbers until the last step.
@@ -18,7 +18,7 @@ Without an HDMI cable, the camera tells its own sensor to run at 30. Plug an HDM
 
 | | |
 |---|---|
-| 60 fps, USB cable only, 10 minutes | 36,263 pictures, 59.94 per second, 0 lost |
+| 60 fps, USB-C cable only, no HDMI, 10 minutes | 36,263 pictures, 59.94 per second, 0 lost |
 | 60 fps with OBS and other programs open, 40 minutes | 144,606 pictures, 59.95 per second, 0 lost |
 | Every picture checked one by one | 600 pictures, 0 missing, 0 sent twice |
 | Camera body in those 10 minutes | 34.1 to 34.8 °C, battery stayed at 63% (the USB cable powers the camera) |

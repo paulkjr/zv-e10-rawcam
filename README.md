@@ -2,15 +2,15 @@
   <a href="#get-started">
     <picture>
       <source media="(max-width: 600px)" srcset="docs/hero-phone.webp">
-      <img src="docs/hero.webp" width="100%" alt="RawCam: RAW video from a Sony ZV-E10 over one USB cable, live in OBS on the Mac">
+      <img src="docs/hero.webp" width="100%" alt="RawCam: RAW 60 fps video from a Sony ZV-E10 over USB-C, not HDMI, live in OBS on the Mac">
     </picture>
   </a>
 </p>
 
-<h1 align="center">RawCam: your Sony ZV-E10 as a live RAW camera for OBS</h1>
+<h1 align="center">RawCam: RAW 60 fps from your Sony ZV-E10 over USB-C</h1>
 
 <p align="center">
-  <b>Up to 60 fps RAW video over one USB cable. No capture card.</b><br>
+  <b>Not HDMI. No capture card. One USB-C cable, live into OBS on the Mac.</b><br>
   Real-time LUTs, and a remote control for the camera on your Mac, iPhone and iPad.
 </p>
 
@@ -30,19 +30,19 @@
 <p align="center"><i>The real app. It plays a made-up test clip here.</i></p>
 
 > [!IMPORTANT]
-> RawCam needs a free plugin on the camera. The plugin is not from Sony, it changes files on the camera, and you use it at your own risk. I tested it on **one** ZV-E10 and **one** Mac. Please read [Good to know](docs/good-to-know.md) first.
+> RawCam needs a free plugin on the camera. The plugin is not from Sony, it changes files on the camera, and you use it at your own risk. I tested it on **one** ZV-E10 and **one** Mac. 60 fps needs the changed plugin from [this page](plugin), the normal one gives 30. Please read [Good to know](docs/good-to-know.md) first.
 
 ## What you get
 
 <p>
 <picture>
   <source media="(max-width: 600px)" srcset="docs/features-phone.webp">
-  <img src="docs/features.webp" width="100%" alt="60 pictures per second, real-time LUTs, tone curve and knobs, the app on iPhone and iPad, straight into OBS without a capture card">
+  <img src="docs/features.webp" width="100%" alt="60 pictures per second, real-time LUTs, tone curve and knobs, the app on iPhone and iPad, RAW over USB-C straight into OBS, without HDMI and without a capture card">
 </picture>
 </p>
 
-* **RAW from the sensor.** 2016 x 1134 pixels, live. The Mac makes the picture, not the camera.
-* **60 fps over USB.** 40 minutes in one piece on my camera: 144,606 pictures, 0 lost. (60 needs [one more change to the plugin](plugin). Without it you get 30.)
+* **RAW over USB-C, not HDMI.** The camera sends what the sensor sees, 2016 x 1134 pixels, live. The Mac makes the picture, not the camera.
+* **60 fps over USB-C.** 40 minutes in one piece on my camera: 144,606 pictures, 0 lost. (60 needs [one more change to the plugin](plugin). Without it you get 30.)
 * **Real-time LUTs.** Your own `.cube` files, with folders, favorites and a strength slider.
 * **A remote for the camera.** ISO, shutter, f-stop and focus change on the ZV-E10 itself, and the picture keeps running.
 * **On your iPhone and iPad.** Scan a code, and Safari opens the whole app. No App Store, no account, no cloud.
@@ -54,10 +54,10 @@
 
 | | Sony's USB streaming | HDMI | **RawCam** |
 |---|---|---|---|
+| Cable | USB-C | HDMI, and a capture card | **only USB-C** |
 | Picture | 1280 x 720 | full HD | **2016 x 1134** |
 | Frames per second | 30 | 60 | **60** (30 without the changed plugin) |
 | What arrives | compressed (MJPEG) | finished by the camera | **RAW from the sensor** |
-| Capture card | no | yes | **no** |
 | Real-time LUTs | in OBS | in OBS | **in the app, made from the RAW** |
 | Change the camera from the Mac while you are live | no | no | **yes** |
 | Sound | yes | yes | no |
@@ -67,7 +67,7 @@
 
 ## Get started
 
-**You need:** a Sony ZV-E10 (the first one) with firmware 2.02 or 2.03, an SD card in the camera, a USB 3 cable (5 Gbps), a Mac with macOS 26, [OBS](https://obsproject.com) and [Homebrew](https://brew.sh).
+**You need:** a Sony ZV-E10 (the first one) with firmware 2.02 or 2.03, an SD card in the camera, a USB-C cable with USB 3 speed (5 Gbps), a Mac with macOS 26, [OBS](https://obsproject.com) and [Homebrew](https://brew.sh).
 
 **1. Put the plugin on the camera.** It is [ZVE10-Plugin](https://github.com/nolan2628/ZVE10-Plugin) by nolan2628, a free project from China with an English guide. [My notes](docs/guide.md#step-1-the-plugin-on-the-camera)
 
@@ -82,7 +82,7 @@ cd ~/zv-e10-rawcam/app
 open RawCam.app
 ```
 
-**3. Plug in the camera** and set its USB connection to **PC Remote**. The picture comes by itself.
+**3. Plug in the camera** with the USB-C cable and set its USB connection to **PC Remote**. The picture comes by itself.
 
 **4. In OBS**, add a **Syphon Client** source and pick **RawCam**. Done.
 
@@ -99,19 +99,19 @@ Yes. RawCam sends the picture to OBS. Press **Start Virtual Camera** there, and 
 <details>
 <summary><b>Can the ZV-E10 give RAW video?</b></summary><br>
 
-Not from the factory. With the plugin, the camera sends the RAW picture of the sensor over USB, and RawCam makes the video from it live.
+Not from the factory. With the plugin, the camera sends the RAW picture of the sensor over USB-C, and RawCam makes the video from it live.
 </details>
 
 <details>
-<summary><b>How do I get 60 fps from the ZV-E10 over USB?</b></summary><br>
+<summary><b>How do I get 60 fps from the ZV-E10 over USB-C?</b></summary><br>
 
-With the changed plugin in [`plugin/`](plugin). Then you get the whole picture 60 times per second with only the USB cable: no HDMI, no recording. The maker's normal plugin gives 30.
+With the changed plugin in [`plugin/`](plugin). Then you get the whole picture 60 times per second with only the USB-C cable: no HDMI, no recording. The maker's normal plugin gives 30.
 </details>
 
 <details>
 <summary><b>Do I need a capture card for OBS?</b></summary><br>
 
-No. The picture comes over USB and goes into OBS with Syphon, a free way to share live video between Mac apps. OBS already has it built in.
+No. The picture comes over USB-C, not HDMI, and goes into OBS with Syphon, a free way to share live video between Mac apps. OBS already has it built in.
 </details>
 
 <details>

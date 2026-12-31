@@ -9,7 +9,7 @@
 | Camera | Sony ZV-E10, the **first** one (`ILCE-ZV-E10`). Not the ZV-E10 II |
 | Firmware | 2.02 or 2.03 (mine: 2.03). Older? Update with Sony's own updater first |
 | SD card | One must be in the camera, or the plugin does not start. RawCam does not record on it |
-| Cable | A real USB 3 cable (5 Gbps). 30 pictures per second need about 70 MB per second, 60 need about 140. Many charging cables are USB 2, and that is too slow |
+| Cable | A USB-C cable with real USB 3 speed (5 Gbps). No HDMI cable. 30 pictures per second need about 70 MB per second, 60 need about 140. Many charging cables are USB 2, and that is too slow |
 | Mac | macOS 26. I use an M1 Pro. Intel Macs are not tested |
 | Programs | [OBS](https://obsproject.com) in the Applications folder, [Homebrew](https://brew.sh) |
 
@@ -57,7 +57,7 @@ Leave the app in this folder. It keeps your settings, looks and photos next to i
 
 1. SD card in, camera on, movie mode.
 2. In the camera menu, set the USB connection to **PC Remote**.
-3. Plug in the USB 3 cable.
+3. Plug the USB-C cable into the camera and the Mac.
 4. Open RawCam. The picture comes by itself after a few seconds. You don't have to start anything in the plugin's menu.
 
 **60 fps:** on the Developer page, set **RAW** to **60 fps** and the button under it, **60 without HDMI**, to **On**. This needs the changed plugin.
