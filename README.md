@@ -7,7 +7,7 @@
   </a>
 </p>
 
-<h1 align="center">RawCam: Sony ZV-E10 RAW at 60 fps over USB-C</h1>
+<h1 align="center">RawCam: RAW 60 fps over USB-C <br>for the Sony ZV-E10</h1>
 
 <p align="center">
   <b>Not HDMI. No capture card. One USB-C cable, live into OBS on the Mac.</b><br>
