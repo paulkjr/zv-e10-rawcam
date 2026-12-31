@@ -1,0 +1,139 @@
+/* The camera for the web page: the real plugin code (menu, wheel, keys, touch, drawing) with a pretend camera around it. The page calls the demo_* functions.
+ * What the camera itself would do (clock, screen memory, microphone, its settings) is made up here */
+#include "src/hal/hal_canvas.c"
+#include "src/ui/zvp_ui_internal.h"
+#include "src/ui/page_cam.h"
+#include "src/ui/home_dial.h"
+#include "include/zvp_exposure.h"
+#include "include/zvp_link.h"
+#include "include/zvp_settings.h"
+#include "src/ui/level.h"
+#include <stdarg.h>
+#include <stdio.h>
+#define OUT __attribute__((used, noinline))
+static uint64_t vms = 100000; uint64_t zvp_monotonic_ms(void) { return vms; }
+void js_log(const char *s, int n);
+void zvp_logf(const char *f, ...) { char b[400]; va_list a; va_start(a, f); int n = vsnprintf(b, sizeof b, f, a); va_end(a); js_log(b, n < 0 ? 0 : n > 399 ? 399 : n); }
+static uint16_t screen[640 * 480]; static uint8_t widget[0x2000]; static uint32_t commits;
+static int f_lock(void *b, int p, void **o) { (void)b; (void)p; *o = screen; return 0; }
+static int f_unlock(void *b) { (void)b; return 0; }
+static int f_rowb(void *b, int16_t *o) { (void)b; *o = 1280; return 0; }
+static int f_rowp(void *b, uint16_t *o) { (void)b; *o = 640; return 0; }
+static void f_size(void *a, float w, float h) { (void)a; (void)w; (void)h; }
+static void f_act(void *a, bool b) { (void)a; (void)b; }
+static void f_inv(void *a) { (void)a; commits++; }
+static uintptr_t vt[16]; static uintptr_t *bmp[4] = {vt};
+static zvp_runtime_t *rt;
+/* the microphone: a beat, 48000 stereo samples a second go round in a piece of memory, like in the camera */
+#define MIC 0x2F001000u
+#define MIC_N 65536u
+static int mic_on = 1; static uint32_t mic_seed = 1;
+static int loud(uint64_t ms, int c) { int beat = (int)(ms % 480), a = beat < 60 ? 24500 : 24500 - (beat - 60) * 52; if (ms % 3840 < 480 && beat < 200) a = a * 5 / 4; a = a * (c ? 92 + (int)(ms / 960 % 3) * 6 : 100) / 100; a = a * (ms % 7680 < 480 ? 98 : 40 + (int)(ms / 480 % 5) * 9) / 100; if (!mic_on) a /= 60; return a < 40 ? 40 : a; }
+int host_phys_read(uint32_t pa, void *to, size_t n) {
+    uint32_t at = MIC + (uint32_t)(vms * 192u % MIC_N);
+    if (pa == 0x041FDD70u && n == 12) { uint32_t a[3] = {MIC, MIC_N, at}; memcpy(to, a, 12); return 0; }
+    if (pa < MIC || pa + n > MIC + MIC_N || (pa & 3u) || (n & 3u)) return -1;
+    int16_t *o = to; for (size_t i = 0; i < n / 4; i++) for (int c = 0; c < 2; c++) { mic_seed = mic_seed * 1664525u + 1013904223u; o[2 * i + (size_t)c] = (int16_t)((int)(mic_seed >> 16) % (loud(vms, c) + 1) * (i & 1 ? 1 : -1)); }
+    return 0;
+}
+/* the camera's own settings */
+static bool cam_ready; static zvp_shoot_state_t cam_now = {.valid = true, .movie_mode = true}; static int cam_exp = 4, cam_pp = 8, next_pp = -9, next_exp = -9; static uint64_t next_at; static zvp_wb_state_t cam_wb = {.valid = true, .mode = 12, .kelvin = 5200};
+bool host_views_ready(void) { return cam_ready; }
+void host_shoot_state(zvp_shoot_state_t *o) { *o = cam_now; }
+static void cam_moves(void) { if (vms < next_at) return; if (next_pp > -9) cam_pp = next_pp; if (next_exp > -9) cam_exp = next_exp; next_pp = next_exp = -9; }
+bool host_set_mode(int32_t v) { next_exp = v; next_at = vms + 500; return true; }
+bool host_set_pp(int v) { next_pp = v; next_at = vms + 500; return true; }
+int host_view(zvp_color_cal_ctx_t *c, uint8_t v, bool save, uint64_t now) { (void)save; (void)now; c->monitor_lut = v; return 0; }
+int host_bright(zvp_color_cal_ctx_t *c, uint8_t v, bool hw, bool save, uint64_t now) { (void)hw; (void)save; (void)now; c->active_bright = v; return 0; }
+void host_look(zvp_runtime_t *r, uint32_t v, bool t, const char *w) { (void)t; (void)w; r->lut.active_sel = v; }
+int host_strength(zvp_lut_ctx_t *l, zvp_lut_param_t p, int v) { if (p != ZVP_LUT_PARAM_STRENGTH || !l->active_sel) return -1; l->adjust[l->active_sel].strength10 = (uint8_t)v; return 0; }
+bool host_iauto(uint8_t c, bool *o) { (void)c; *o = cam_exp == 0; return true; }
+bool host_exp_mode(int32_t *o) { *o = cam_exp; return cam_exp >= 0; }
+bool host_pp(int *o) { *o = cam_pp; return cam_pp >= 0; }
+bool host_wb(zvp_wb_state_t *o) { *o = cam_wb; return cam_wb.valid; }
+/* ISO, shutter, f-stop, exposure: places in the lists of zvp_exposure.c. On the real camera nobody knows yet where these numbers are */
+static int cam_ex[ZVP_EXP_COUNT] = {8, 15, 0, 6};
+static int ex_read(zvp_exp_t k) { return k == ZVP_EXP_KELVIN ? cam_wb.mode == 12 ? (cam_wb.kelvin - 2500) / 100 : -1 : cam_ex[k]; }
+static bool ex_put(zvp_exp_t k, int i) { if (k == ZVP_EXP_KELVIN) { cam_wb.mode = 12; cam_wb.kelvin = 2500 + 100 * i; } else cam_ex[k] = i; return true; }
+static const zvp_exp_ops_t EX = {.read = ex_read, .put = ex_put, .knows = 31, .key = {[ZVP_EXP_ISO] = ZVP_KEY_RIGHT, [ZVP_EXP_COMP] = ZVP_KEY_DOWN}};
+/* all of Sony's settings. all_work = 0: like on the camera today, nobody knows where it keeps them */
+static uint8_t cam_set[ZVP_S_COUNT]; static int all_work = 1, menu_presses;
+bool host_focus_read(int32_t *o) { for (unsigned i = 0; i < 2u * ZVP_FOCUS_KINDS; i++) o[i] = ZVP_REMOTE_NOTHING; o[2 * ZVP_FOCUS_MODE] = cam_set[ZVP_S_FOCUS_AREA] == 1 ? 11 : cam_set[ZVP_S_FOCUS_AREA] == 5 ? 4 : 1; o[2 * ZVP_FOCUS_ZONE] = cam_set[ZVP_S_ZONE] + 1; return cam_ready; }
+bool host_focus_set(uint32_t k, int v) { if (k != ZVP_FOCUS_ZONE || v < 1 || v > 9) return false; cam_set[ZVP_S_ZONE] = (uint8_t)(v - 1); return true; }
+static int set_read(zvp_set_id_t id) { return !cam_ready ? -1 : id == ZVP_S_WB ? cam_wb.mode - 1 : cam_set[id]; }
+static bool set_put(zvp_set_id_t id, int i) { if (id == ZVP_S_WB) cam_wb.mode = i + 1; else cam_set[id] = (uint8_t)i; return true; }
+static bool menu_key(bool down) { menu_presses += down; return true; }          /* the page looks at this number and opens Sony's menu */
+static const zvp_set_ops_t WORKS = {set_read, set_put, menu_key}, TODAY = {NULL, NULL, menu_key};
+/* somebody holds the camera: it is never quite still */
+float sinf(float); static bool tilt(int *r, int *p) { *r = (int)(26 * sinf((float)(vms % 1000000u) / 2300)); *p = (int)(13 * sinf((float)(vms % 1000000u) / 3700)); return true; }
+static void works(int yes) { all_work = yes; zvp_set_ops(yes ? &WORKS : &TODAY); zvp_exp_set_ops(yes ? &EX : NULL); zvp_level_set_source(yes ? tilt : NULL); }
+/* the drawing clock: 30 a second, 60 only while the plugin asks for it */
+static _Alignas(8) uint8_t sony_clock[0x500]; static uint64_t clock_us(void) { uint64_t v; memcpy(&v, sony_clock + 16, 8); return v; }
+static double frac; void zvp_runtime_ui_frame_tick(void); void load_prefs_and_apply(void);
+static uint32_t raw_part;
+/* RawCam on the other end of the cable: tells its values piece by piece and follows the wheel, like the real one at 60 pictures per second */
+static int mac_k = 5200, mac_turn; static uint32_t mac_seen[5], mac_want[5]; static uint64_t mac_next, mac_at[5]; static const char *const MAC_LOOK = "Stage Look";
+static uint32_t mac_number(int k, int i) {
+    if (k == ZVP_EXP_KELVIN) return (uint32_t)(2500 + 100 * i);
+    const char *t = zvp_exp_text((zvp_exp_t)k, i); uint32_t v = 0; int after = -1; if (*t == 'A' || *t == 'B') return *t == 'A' ? ZVP_LINK_AUTO : 0; if (t[0] == '1' && t[1] == '/') t += 2; else if (k == ZVP_EXP_SHUTTER) return 0;
+    for (; *t; t++) { if (*t == '.') after = 0; else if (*t >= '0' && *t <= '9') { v = v * 10 + (uint32_t)(*t - '0'); if (after >= 0) after++; } } if (k == ZVP_EXP_FSTOP) for (int n = after < 0 ? 0 : after; n < 2; n++) v *= 10; return v;
+}
+static void mac_moves(void) {
+    if (!rt->craw.usb_stream_active || vms < mac_next) return; mac_next = vms + 60; static const zvp_exp_t E[5] = {0, ZVP_EXP_ISO, ZVP_EXP_SHUTTER, ZVP_EXP_FSTOP, ZVP_EXP_KELVIN};
+    for (int i = 0; i < 8; i++) { uint32_t w = zvp_link_give(), k = w >> 26; if (!w || k > 4 || w == mac_seen[k]) continue; mac_seen[k] = w; mac_want[k] = w & 0xFFFFFu; mac_at[k] = vms + 250; mac_turn = (int)k - 1; }
+    for (int k = 1; k < 5; k++) if (mac_want[k] && vms >= mac_at[k]) { if (k == 4) mac_k = (int)mac_want[k]; else for (int i = 0, n = zvp_exp_places(E[k]); i < n; i++) if (mac_number((int)E[k], i) == mac_want[k]) { cam_ex[E[k]] = i; break; } mac_want[k] = 0; }
+    int n = (int)strlen(MAC_LOOK), t = mac_turn++ % 14; uint32_t p = 0;
+    if (t < 4) zvp_link_take((uint32_t)(t + 1) << 26 | (mac_want[t + 1] ? mac_want[t + 1] : t == 3 ? (uint32_t)mac_k : mac_number((int)E[t + 1], cam_ex[E[t + 1]])));
+    else if (t == 4) zvp_link_take(ZVP_LINK_LOST << 26); else if (t == 5) zvp_link_take(ZVP_LINK_NAME_SUM << 26 | (uint32_t)n << 16 | zvp_link_sum(MAC_LOOK, (uint32_t)n));
+    else if ((t - 6) * 3 < n) { for (int i = 0; i < 3 && (t - 6) * 3 + i < n; i++) p |= (uint32_t)(uint8_t)MAC_LOOK[(t - 6) * 3 + i] << 8 * i; zvp_link_take((ZVP_LINK_NAME + (uint32_t)(t - 6)) << 26 | p); } else mac_turn = 0;
+}
+static void frame(void) { cam_moves(); mac_moves(); frac += clock_us() ? (double)clock_us() / 1000 : 1000. / 60; int d = (int)frac; frac -= d; vms += (uint64_t)d; if (rt->craw.usb_stream_active) { raw_part += (uint32_t)d * 60; rt->craw.shm_snap.write_seq += raw_part / 1000; raw_part %= 1000; } zvp_runtime_ui_frame_tick(); }
+/* keys, dials, finger: they go in where the camera hands them in */
+int _ZN12InputService26callback_convert_focus_magEiP16_InfraInputEvent(int, zvp_infra_input_event_t *);
+int _ZN12InputService11callback_tpEiP16_InfraInputEvent(int, zvp_infra_input_event_t *);
+int _ZN12InputService26callback_dial_signed_speedEiP16_InfraInputEvent(int, zvp_infra_input_event_t *);
+void *_ZN12InputService11createEventEmh(void *, unsigned long, unsigned char);
+static uint32_t to_cam; void host_key(uint32_t k, bool d, bool ours) { (void)k; (void)d; if (!ours) to_cam++; }
+void host_event(uint32_t e) { (void)e; to_cam++; }
+
+OUT void *demo_screen(void) { return screen; }
+OUT uint32_t demo_commits(void) { return commits; }
+OUT int demo_touch(int x, int y, int d) { zvp_infra_input_event_t e = {.w1 = ((uint32_t)(uint16_t)x << 16) | (uint16_t)y, .w2 = (uint32_t)d}; uint32_t t = rt->tp_tail; e.w0 = ZVP_EV_W0_TOUCH_MAGIC; _ZN12InputService11callback_tpEiP16_InfraInputEvent(0, &e); return rt->tp_tail != t; }
+OUT int demo_key(uint32_t k, int d) { uint32_t c = to_cam; zvp_infra_input_event_t e = {.w0 = k, .w2 = (uint32_t)d}; _ZN12InputService26callback_convert_focus_magEiP16_InfraInputEvent(0, &e); return to_cam != c; }    /* 1 = the camera got it */
+OUT int demo_ok(int d) { uint32_t c = to_cam; (void)_ZN12InputService11createEventEmh(NULL, d ? ZVP_EV_ENTER_PRESS : ZVP_EV_ENTER_RELEASE, 4); return to_cam != c; }
+OUT int demo_dial(int top, int way) {
+    uint32_t c = to_cam; zvp_infra_input_event_t e = {.w0 = top ? ZVP_KEY_DIAL_TOP : ZVP_KEY_DIAL_WHEEL, .w2 = (uint32_t)(way < 0 ? -22 : 22)}; _ZN12InputService26callback_dial_signed_speedEiP16_InfraInputEvent(0, &e); frame(); e.w2 = 0; _ZN12InputService26callback_dial_signed_speedEiP16_InfraInputEvent(0, &e); return to_cam != c;
+}
+static int owed; OUT void demo_step(int ms) { owed += ms < 0 ? 0 : ms > 200 ? 200 : ms; while (owed > 0) { uint64_t b = vms; frame(); owed -= (int)(vms - b); } }
+OUT int demo_get(int w) {
+    switch (w) {
+    case 0: return rt->input.home_visible; case 1: return rt->input.menu_visible; case 2: return cam_exp; case 3: return cam_pp; case 4: return rt->craw.usb_stream_active ? mac_k : cam_wb.mode == 12 ? cam_wb.kelvin : 5200; case 5: return (int)rt->lut.active_sel;
+    case 6: return rt->lut.active_sel ? rt->lut.adjust[rt->lut.active_sel].strength10 : 0; case 7: { uint32_t u = __atomic_load_n(&rt->input.home_away_until, __ATOMIC_ACQUIRE); return u != 0u && (int32_t)(u - (uint32_t)vms) > 0; }
+    case 8: return zvp_home_dial_is_open(); case 9: return rt->input.lut_drawer_open; case 10: return cam_now.recording; case 11: return rt->craw.usb_stream_active; case 12: return cam_now.movie_mode; case 13: return zvp_ui_cam_is_open();
+    case 14: return rt->color_cal.active_bright; case 15: return rt->color_cal.monitor_lut; case 16: return rt->info_hide; case 17: return (int)cam_wb.mode; case 18: return all_work; case 19: return menu_presses; case 21: return rt->info_see;
+    case 30: case 31: case 32: case 33: return cam_ex[w - 30]; }
+    return -1;
+}
+OUT const char *demo_text(int k) { return k < 0 || k >= ZVP_EXP_KELVIN ? "" : zvp_exp_text((zvp_exp_t)k, cam_ex[k]); }
+OUT void demo_set(int w, int v) {
+    switch (w) {
+    case 30: case 31: case 32: case 33: { int n = zvp_exp_places((zvp_exp_t)(w - 30)); cam_ex[w - 30] = v < 0 ? 0 : v >= n ? n - 1 : v; break; }
+    case 40: works(v != 0); break; case 0: cam_ready = v; break; case 3: cam_pp = v; break; case 4: cam_wb.kelvin = v; break; case 7: __atomic_store_n(&rt->input.home_away_until, 0u, __ATOMIC_RELEASE); break; case 10: cam_now.recording = v; break; case 11: rt->craw.usb_stream_active = v; if (!v) zvp_link_gone(); break;
+    case 12: cam_now.movie_mode = v; break; case 20: mic_on = v; break; case 21: rt->temp_box_c10 = v; break; case 22: rt->temp_batt_c10 = v; break; case 23: cam_now.camera_menu = v; break; case 24: cam_now.playback = v; break; case 25: zvp_runtime_save_prefs(); break; }
+}
+OUT void demo_boot(void) {
+    static const char *const N[] = {"Off", "Warm", "Cool", "Film", "Teal", "Fade", "Mono", "Night"};
+    static const zvp_fbrk_platform_ops_t a; static const zvp_dexp_platform_ops_t b; static const zvp_pose_platform_ops_t c;
+    rt = zvp_runtime_get(); vt[4] = (uintptr_t)f_rowb;
+    s_obj.grm_lock_bits = f_lock; s_obj.grm_unlock_bits = f_unlock; s_obj.grm_row_pixels = f_rowp; s_obj.cacheimg_set_size = f_size; s_obj.layer_set_active = f_act; s_obj.sprite_invalidate = f_inv;
+    rt->bridge.symbols_resolved = true; rt->bridge.canvas_ready = true; rt->bridge.canvas_widget = widget; rt->bridge.layer_obj = widget; rt->bridge.bmp_obj = bmp; rt->bridge.ticker_ready = true;
+    zvp_input_init(&rt->input, 0x1234); rt->input.menu_visible = false; rt->guard_cleared = true; rt->boot_evaluated = true; zvp_lvgl_port_init(&rt->lvgl, &rt->bridge); zvp_bridge_clear_canvas(&rt->bridge); rt->plugin_active = true;
+    { uint64_t v = 33333; uint32_t one = 1; memcpy(sony_clock + 16, &v, 8); memcpy(sony_clock + 0x480, &one, 4); rt->bridge.widget_system = sony_clock; }
+    zvp_fbrk_init(&rt->fbrk, &a); zvp_dexp_init(&rt->dexp, &b); (void)zvp_pose_init(&rt->pose, &c);
+    snprintf(rt->share.status_text, sizeof rt->share.status_text, "Ready to start"); snprintf(rt->share.ftp_status_text, sizeof rt->share.ftp_status_text, "FTP Standby");
+    zvp_lut_ctx_t *l = &rt->lut; l->num_slots = 8; l->bundle_ready = l->hook_installed = true;
+    for (int i = 0; i < 8; i++) { snprintf(l->look_ids[i], sizeof l->look_ids[i], "sony-%d", i); snprintf(l->look_names[i], sizeof l->look_names[i], "%s", N[i]); snprintf(l->look_short_names[i], sizeof l->look_short_names[i], "%s", N[i]); l->adjust[i].strength10 = 10; }
+    l->favorite[3] = true; l->active_sel = 3; rt->color_cal.active_bright = 2;
+    for (int i = 0; i < ZVP_S_COUNT; i++) cam_set[i] = zvp_set(i)->start; cam_set[ZVP_S_FOCUS_AREA] = 1; works(1); rt->home_enabled = true; load_prefs_and_apply();
+    rt->input.c1_keycode = ZVP_KEY_C1_DEFAULT; rt->temp_valid = true; rt->temp_display_enabled = true; rt->temp_box_c10 = 364; rt->temp_batt_c10 = 312; rt->home_good = 3; rt->home_armed = false; if (rt->home_tripped) { rt->home_tripped = false; rt->home_enabled = true; }
+}

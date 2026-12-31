@@ -1,11 +1,19 @@
-# A new screen for the ZV-E10
+# A new UI for the ZV-E10, without flashing the firmware
 
-<p align="center"><img src="../docs/camera-screen.webp" width="620" alt="The new screen in the demo: a wheel for color temperature and ISO, the menu, guide lines, and only the picture"></p>
+<p align="center"><b><a href="https://paulkjr.github.io/zv-e10-rawcam/demo/">▶ Try it in your browser</a></b><br>Touch it like a real camera, on a phone or a computer. Nothing to install.</p>
+
+<p align="center"><a href="https://paulkjr.github.io/zv-e10-rawcam/demo/"><img src="../docs/camera-screen.webp" width="620" alt="The new screen in the demo: a wheel for color temperature and ISO, the menu, guide lines, and only the picture"></a></p>
 <p align="center"><i>The real menu and wheel code of the plugin, running on a drawn camera. The picture and Sony's own line with 1/125 are made up here.</i></p>
 
 > **Not on a real camera yet.** This is brand new. It passed all its tests on the computer, with the real camera code and a pretend camera. **Nobody has started it on a camera so far.** Mine gets it next. If you have only one camera, please wait until this line is gone.
 
 It is a second change to **[nolan2628/ZVE10-Plugin](https://github.com/nolan2628/ZVE10-Plugin) v1.1.4** (GPL-3.0), on top of the [60 fps change](../plugin). The plugin is the work of nolan2628. Only the change is mine. It is not from the maker and not supported by them, so please bring questions about it here.
+
+## No firmware flashing
+
+Sony's firmware is not changed and not replaced. The plugin is one file that the camera loads when it starts, and it only changes things in memory while the camera is on. To make that happen, the plugin's install puts that file on the camera and changes a few start settings. The maker's uninstall takes the file away and puts the settings back.
+
+It is still a change to your camera, and there is no full backup on firmware 2.03. So: your risk.
 
 ## What it does
 
@@ -48,6 +56,18 @@ Installing it and going back works like for [the 60 fps change](../plugin#put-it
 * No SD card in the camera = no plugin at the next start. An empty file with the name `ZVP_OFF` on the card does the same.
 * The first three starts are a trial. If the camera restarts by itself in the first 10 seconds, the new main screen stays off.
 * You can switch it off yourself: SYSTEM, "New main screen".
+
+## The demo in the browser
+
+[The demo](https://paulkjr.github.io/zv-e10-rawcam/demo/) is the same menu and wheel code, built for the browser, with a pretend camera around it ([`demo/demo.c`](demo/demo.c)). Made up in it: the picture, the sound, the numbers, Sony's own pages. "Planned settings" also shows what nobody can read from the camera so far. It never talks to a camera and sends nothing anywhere.
+
+Build it yourself on a Mac, after `./screen/build.sh`:
+
+```bash
+./screen/demo/build.sh
+```
+
+The page is in [`docs/demo`](../docs/demo).
 
 ## Letters and icons
 

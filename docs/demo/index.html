@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>A new UI for the ZV-E10, without flashing the firmware</title>
+<meta name="description" content="Try it in your browser. Touch it like a real camera: the menu, the wheel for color temperature and ISO, guide lines. The real plugin code, running in your browser.">
+<meta property="og:title" content="A new UI for the ZV-E10, without flashing the firmware">
+<meta property="og:description" content="Try it in your browser and touch it like a real camera. The real plugin code, running in your browser.">
+<meta property="og:image" content="https://paulkjr.github.io/zv-e10-rawcam/demo/preview.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<!-- Source of camera.wasm (GPL-3.0): https://github.com/paulkjr/zv-e10-rawcam/tree/main/screen -->
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+@font-face{font-family:Manrope;src:url(Manrope-latin.ttf);font-weight:200 800;font-display:swap}
+:root{color-scheme:light dark;--desk:light-dark(#c9c8c4,#26282a);--ink:light-dark(#1b1b1c,#ecebe8);--soft:light-dark(#4b4a48,#a9a8a4);--red:#dd3311}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0;-webkit-tap-highlight-color:transparent}
+html,body{height:100%}
+body{margin:0;background:var(--desk);color:var(--ink);font:500 15px/1.45 Manrope,system-ui,sans-serif;overflow:hidden;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+button{font:inherit;color:inherit;border:0;padding:0;background:none;cursor:pointer;touch-action:none}
+:focus-visible{outline:2px solid #fff;outline-offset:3px}
+
+/* the whole page: camera, then one line of words. The camera is drawn after the real one, seen from behind and a little from above.
+   --p = one step of the drawing: camera 890 wide, top plate 160 high, back 457 high */
+main{height:100%;display:grid;grid-template-rows:minmax(0,1fr) auto;justify-items:center;align-items:center;padding:14px;gap:12px;--foot:128px;--p:min((100vw - 32px)/890,(100dvh - var(--foot) - 40px)/619)}
+.cam{position:relative;width:calc(890*var(--p));height:calc(619*var(--p));filter:drop-shadow(0 calc(9*var(--p)) calc(12*var(--p)) #0005);color:#f1f0ee;font-family:"Helvetica Neue",Helvetica,Arial,sans-serif}
+.body{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+.top,.back,.lcd{position:static}
+.at{position:absolute;left:calc(var(--x)*var(--p));top:calc(var(--y)*var(--p));translate:-50% -50%}
+.glass{position:absolute;left:calc(161*var(--p));top:calc(245*var(--p));width:calc(433*var(--p));aspect-ratio:4/3;background:#000;overflow:hidden;touch-action:none;cursor:pointer}
+.view{position:absolute;left:0;top:7.0833%;width:100%;height:75%;overflow:hidden}
+.view i{position:absolute;inset:0;mix-blend-mode:multiply}.view img{position:absolute;inset:-2%;width:104%;height:104%;object-fit:cover;animation:hand 17s ease-in-out infinite alternate;scale:var(--zoom,1);transition:scale .25s}
+@keyframes hand{0%{transform:translate(-.5%,.3%)}30%{transform:translate(.3%,-.4%)}65%{transform:translate(.6%,.5%)}100%{transform:translate(-.3%,-.2%)}}
+.glass canvas{position:absolute;inset:0;width:100%;height:100%}
+.glass.off>*{visibility:hidden}
+
+/* a button: i = the cap in its groove, em = the word printed beside it */
+.b{display:grid;place-items:center;flex:none;--w:46;--h:46;width:calc(var(--w)*var(--p));height:calc(var(--h)*var(--p));font-weight:700;font-size:max(9px,calc(17*var(--p)))}
+.b::after{content:"";position:absolute;inset:min(0px,calc((var(--h)*var(--p) - 44px)/2)) min(0px,calc((var(--w)*var(--p) - 44px)/2))}
+.b>*{grid-area:1/1;pointer-events:none}
+.b i{width:100%;height:100%;border-radius:50%;background:radial-gradient(circle at 42% 30%,#3a3a3c,#262627 55%,#1c1c1d);box-shadow:inset 0 0 0 calc(2.5*var(--p)) #0d0d0e,inset 0 calc(4*var(--p)) calc(3*var(--p)) #ffffff17,0 1px 0 #ffffff26,0 0 0 1px #0b0b0c;transition:filter .06s}
+.b.on i{filter:brightness(.6)}.b.on>:not(i,em){opacity:.75}
+.b em,.ring em{font-style:normal;white-space:nowrap}
+.b em{position:absolute;font-size:max(9px,calc(14.5*var(--p)));line-height:1;letter-spacing:-.01em}
+.b svg,.ring svg{display:block;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.b svg{width:60%}
+#menu em{bottom:calc(100% + 5*var(--p))}
+.rec i{background:radial-gradient(#2a1d1b 34%,#1a1a1b 36% 44%,#a5382c 47% 56%,#1b1b1c 60%)}
+.rec.run i{background:radial-gradient(#ff3c22 34%,#1a1a1b 36% 44%,#ff3c22 47% 56%,#1b1b1c 60%)}
+.pow{border-radius:calc(9*var(--p))}.pow i{border-radius:calc(9*var(--p));background:#151516}
+.pow b{width:52%;height:78%;justify-self:start;margin-left:3%;border-radius:calc(8*var(--p));background:repeating-linear-gradient(90deg,#1d1d1e 0 2px,#3d3d40 2px 3px,#1d1d1e 3px 5px),#2c2c2e;box-shadow:0 0 0 1px #000,inset 0 1px 0 #ffffff2e;transition:translate .1s}
+.pow[data-on="1"] b{translate:80% 0}
+.pow em{bottom:calc(100% + 3*var(--p));display:flex;gap:calc(7*var(--p))}.pow em u{text-decoration:none;opacity:.6}.pow[data-on="1"] em u:last-child,.pow[data-on="0"] em u:first-child{opacity:1}
+#c1 em{right:calc(100% + 1*var(--p));bottom:72%}
+#mode em{bottom:calc(100% + 3*var(--p));font-size:max(8px,calc(11.5*var(--p)));display:flex;align-items:center;gap:.2em}#mode em svg{width:1.55em}
+.shut i{background:radial-gradient(circle at 42% 28%,#4c4c4f,#29292b 60%,#1d1d1e);box-shadow:0 0 0 calc(3*var(--p)) #101011,0 0 0 calc(4*var(--p)) #4b4b4e}
+.lev{--w:44;--h:34}.lev span{font-size:max(9px,calc(14.5*var(--p)))}
+
+.dial{position:absolute;left:calc(686*var(--p));top:calc(104*var(--p));width:calc(109*var(--p));height:calc(84*var(--p));cursor:ew-resize}
+.dial i{position:absolute;left:0;right:0;top:32%;bottom:0;border-radius:0 0 50%/0 0 14%;overflow:hidden;background:repeating-linear-gradient(90deg,#77777b 0 1px,#38383a 1px 2.5px,#0d0d0e 2.5px 5px);background-position-x:var(--x,0px)}
+.dial i::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,#000d,#0000 30% 66%,#000d)}
+.dial b{position:absolute;left:0;right:0;top:0;height:64%;border-radius:50%;background:conic-gradient(from 20deg,#19191a,#4d4d50 9%,#1d1d1e 20%,#29292b 46%,#59595c 57%,#1f1f20 70%,#19191a);box-shadow:inset 0 0 0 1px #6a6a6d}
+
+.ring{position:absolute;left:calc(625*var(--p));top:calc(357*var(--p));width:calc(184*var(--p));aspect-ratio:1;container-type:size;touch-action:none;cursor:grab}
+.ring:active{cursor:grabbing}
+.ring .rim,.ring .face{position:absolute;border-radius:50%;pointer-events:none}
+.ring .well{position:absolute;inset:16%;border-radius:50%;background:#09090a;box-shadow:0 0 0 1px #000,0 0 0 .7cqw #2b2b2d,0 1px 0 .8cqw #ffffff1a;transition:transform .07s}
+.ring .rim{inset:2.5%;background:repeating-conic-gradient(#c9c9cc 0 1.3deg,#7c7c80 1.3deg 2.9deg,#0c0c0d 3.6deg 7.5deg);-webkit-mask:radial-gradient(#0000 46%,#000 54%,#000 69%,#0000 70.5%);mask:radial-gradient(#0000 46%,#000 54%,#000 69%,#0000 70.5%);transform:rotate(var(--r,0deg))}
+.ring .face{inset:2.5%;background:linear-gradient(200deg,#000a,#0000 52%,#ffffff24);-webkit-mask:radial-gradient(#0000 46%,#000 50%);mask:radial-gradient(#0000 46%,#000 50%)}
+.ring .well::before{content:"";position:absolute;inset:17%;border-radius:50%;background:radial-gradient(circle at 45% 35%,#39393b,#1b1b1c 70%)}
+.ring[data-p="0"] .well{transform:perspective(500px) rotateX(9deg)}.ring[data-p="1"] .well{transform:perspective(500px) rotateY(9deg)}.ring[data-p="2"] .well{transform:perspective(500px) rotateX(-9deg)}.ring[data-p="3"] .well{transform:perspective(500px) rotateY(-9deg)}
+.ring button{position:absolute;font-weight:700;font-size:max(9px,8.6cqw);line-height:1;border-radius:8px;display:flex}
+.ring .n{left:28%;width:44%;top:0;height:31%;justify-content:center;align-items:flex-start;padding-top:5.5cqw}
+.ring .s{left:30%;width:40%;bottom:0;height:31%;justify-content:center;align-items:flex-end;padding-bottom:3.5cqw}
+.ring .e{right:0;width:31%;top:32%;height:36%;justify-content:flex-end;align-items:center;padding-right:.8cqw;font-size:max(9px,7.9cqw)}
+.ring .w{left:0;width:31%;top:24%;height:52%;flex-direction:column;justify-content:space-between;align-items:flex-start;padding:2cqw 0 2cqw 4cqw}
+.ring svg{width:12cqw;height:12cqw}.ring .s svg{width:10.500cqw;height:10.500cqw}
+.ring .ok{inset:33.5%;border-radius:50%;background:conic-gradient(from 25deg,#1a1a1b,#525255 8%,#1b1b1c 22%,#242426 47%,#6b6b6f 58%,#202021 72%,#1a1a1b);box-shadow:0 0 0 1px #000,0 0 0 1.2cqw #1a1a1b,0 0 0 1.7cqw #4a4a4d}
+.ring .ok.on{filter:brightness(.65)}
+
+footer{width:min(100%,calc(860*var(--p)));display:flex;flex-wrap:wrap;gap:6px 18px;align-items:center;justify-content:space-between;min-height:74px}
+h1{font-size:15px;line-height:1.3;margin:0;font-weight:700}
+footer>div:first-child{flex:1 1 0}.say{margin:0;max-width:62ch;min-height:2.9em}
+.note{font-size:13px;color:var(--soft);margin:0;width:100%}.note a{color:inherit;text-underline-offset:2px}
+.sw{display:flex;gap:8px}
+.sw button{min-height:44px;padding:0 14px;border-radius:22px;border:1.5px solid color-mix(in srgb,var(--ink) 38%,#0000);font-weight:600;touch-action:manipulation}
+.sw button[aria-pressed=true]{background:var(--ink);color:var(--desk);border-color:var(--ink)}
+.sw :focus-visible,footer :focus-visible{outline-color:var(--ink)}
+#load{position:absolute;inset:0;display:grid;place-content:center;gap:10px;color:#fff;text-align:center;font-size:15px;padding:20px}
+#load progress{width:180px;height:4px;appearance:none;border:0;background:#333}#load progress::-webkit-progress-value{background:#fff}#load progress::-webkit-progress-bar{background:#333}#load progress::-moz-progress-bar{background:#fff}
+
+/* small screens: the picture would be too small to touch, so the camera is pulled apart. Same parts, same order: screen big, then the top plate, then the right side of the back */
+@media (max-aspect-ratio:1/1),(max-height:540px){
+ body{background:#1a1a1b;color:#ecebe8;--ink:#ecebe8;--desk:#1a1a1b;--soft:#a9a8a4}
+ .body{display:none}.at,.dial,.ring,.glass{position:relative;left:auto;top:auto;translate:none}
+ .cam{width:100%;height:100%;min-height:0;filter:none;display:grid}
+ .top{position:relative;display:flex;align-items:flex-end;background:linear-gradient(#0c0c0d,#39393b 3%,#29292b 20%,#202021)}
+ .top .b,.back .b{--w:48;--h:48;--p:1px;font-size:17px}.b em,.lev span{font-size:12px}
+ .top .rec{--w:54;--h:54}.top .shut{--w:52;--h:52}.top .pow{--w:54;--h:27}.pow em{font-size:11px;gap:5px}
+ .lev,#mode em span{display:none}#mode em{font-size:12px}#c1 em{right:auto;bottom:calc(100% + 3px)}
+ .dial{width:76px;height:58px}
+ .back{position:relative;display:grid;min-height:0;background:linear-gradient(90deg,#1d1d1e,#262627 30%,#232324)}
+ .back::before{content:"";position:absolute;right:0;top:10px;bottom:0;width:calc(50% - min(25vw,115px) + 6px);border-radius:14px 0 0 0;background:var(--grip);-webkit-mask:radial-gradient(circle min(31.500vw,146px) at calc(-1*min(25vw,115px) + 2px) 50%,#0000 98%,#000);mask:radial-gradient(circle min(31.500vw,146px) at calc(-1*min(25vw,115px) + 2px) 50%,#0000 98%,#000);box-shadow:inset 1px 1px 0 #ffffff14}
+ .ring{width:auto;height:100%;max-height:min(58vw,260px);max-width:min(58vw,260px);margin:auto}
+}
+.cam{--grip:radial-gradient(circle at 35% 30%,#59595c 0 12%,#0000 26%) 0 0/7px 7px,radial-gradient(circle at 35% 30%,#59595c 0 12%,#0000 26%) 3.5px 3.5px/7px 7px,linear-gradient(90deg,#2d2d2f,#363638 45%,#1d1d1e)}
+@media (max-width:1000px){main{--foot:164px}}
+@media (max-aspect-ratio:1/1){
+ main{--w:min(100vw,calc((100dvh - 372px)*4/3));padding:0;gap:0;grid-template-rows:minmax(0,1fr) auto;align-items:stretch}
+ .cam{grid-template:"lcd" auto "top" auto "back" minmax(0,1fr)/1fr}
+ .lcd{grid-area:lcd;display:grid;place-items:center;background:#000}.glass{width:var(--w)}
+ .top{grid-area:top;justify-content:space-between;padding:24px max(14px,calc(50vw - 300px)) 9px}
+ .back{grid-area:back;grid-template:"menu ring ." 1fr "fn ring ." 1fr "play ring del" 1fr/1fr min(58vw,260px) 1fr;place-items:center;padding:12px max(6px,calc(50vw - 300px)) 6px}
+ #menu em{bottom:calc(100% + 1px)}#menu{margin-top:10px}
+ footer{width:100%;padding:6px 14px 12px;min-height:98px;gap:4px 12px;flex-wrap:wrap}
+ h1{display:none}footer>div:first-child{flex:1 1 170px}.say{font-size:14px;line-height:1.35;min-height:2.7em}.sw button{padding:0 12px;font-size:14px}.note{font-size:13px;line-height:1.3}
+}
+@media (max-aspect-ratio:1/1) and (min-width:700px){.top .b,.back .b{--w:60;--h:60}.top .rec{--w:66;--h:66}.top .shut{--w:64;--h:64}.dial{width:110px;height:78px}}
+@media (max-aspect-ratio:1/1) and (max-width:480px){.pow{display:none!important}}
+@media (max-aspect-ratio:1/1) and (max-height:700px){footer{min-height:0;padding:4px 14px 8px}.say{min-height:0}.note span{display:none}.back .b{--w:42;--h:42}.top{padding-block:20px 6px}}
+/* phone lying on its side: screen left, everything else right */
+@media (min-aspect-ratio:1/1) and (max-height:540px){
+ main{padding:0;display:block}
+ .cam{grid-template:"lcd top" auto "lcd back" 1fr/auto 1fr}
+ .lcd{grid-area:lcd;height:100dvh;aspect-ratio:4/3;max-width:60vw;display:grid;place-items:center;background:#000}.glass{width:100%}
+ .top{grid-area:top;padding:20px 12px 6px;gap:6px;justify-content:space-between}.pow,.shut{display:none!important}
+ .top .b,.back .b{--w:44;--h:44}.top .rec{--w:46;--h:46}.dial{width:70px;height:52px}
+ .back{grid-area:back;grid-template:"menu ring ." 1fr "fn ring ." 1fr "play ring del" 1fr/50px 1fr 50px;place-items:center;padding:8px 6px 6px}
+ .back::before{display:none}
+ #menu em{bottom:calc(100% + 1px)}#menu{margin-top:10px}
+ .ring{max-width:100%;max-height:min(100%,240px);height:auto;width:100%}
+ footer{display:none}
+}
+@media (prefers-reduced-motion:reduce){.view img{animation:none}.b i,.ring .well{transition:none}}
+</style>
+</head>
+<body>
+<main>
+ <div class="cam" id="cam">
+  <svg class="body" viewBox="0 0 890 619" aria-hidden="true">
+   <defs>
+    <linearGradient id="gt" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4a4a4d"/><stop offset=".35" stop-color="#343436"/><stop offset="1" stop-color="#232325"/></linearGradient>
+    <linearGradient id="gb" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3c3c3f"/><stop offset=".08" stop-color="#2b2b2d"/><stop offset="1" stop-color="#1b1b1c"/></linearGradient>
+    <linearGradient id="gr" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2e2e30"/><stop offset="1" stop-color="#1e1e1f"/></linearGradient>
+    <linearGradient id="gh" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#0c0c0d"/><stop offset=".28" stop-color="#3b3b3e"/><stop offset=".55" stop-color="#1c1c1d"/><stop offset="1" stop-color="#080809"/></linearGradient>
+    <linearGradient id="gl" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#333336"/><stop offset=".2" stop-color="#0e0e0f"/><stop offset=".75" stop-color="#070708"/><stop offset="1" stop-color="#1a1a1c"/></linearGradient>
+    <linearGradient id="gn" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#0c0c0d"/><stop offset=".12" stop-color="#3a3a3d"/><stop offset=".3" stop-color="#111112"/><stop offset=".47" stop-color="#8c8c90"/><stop offset=".6" stop-color="#19191a"/><stop offset=".88" stop-color="#3a3a3d"/><stop offset="1" stop-color="#0c0c0d"/></linearGradient>
+    <linearGradient id="gs" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f2f2f3"/><stop offset=".5" stop-color="#a5a5a9"/><stop offset="1" stop-color="#5c5c60"/></linearGradient>
+    <linearGradient id="gg" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#fff" stop-opacity=".03"/><stop offset=".62" stop-color="#fff" stop-opacity=".12"/><stop offset=".84" stop-color="#000" stop-opacity=".25"/><stop offset="1" stop-color="#000" stop-opacity=".6"/></linearGradient>
+    <pattern id="pg" width="11" height="11" patternUnits="userSpaceOnUse"><g><ellipse cx="3" cy="3" rx="2.5" ry="2" fill="#17171a"/><ellipse cx="2.6" cy="2.4" rx="1.6" ry="1.1" fill="#626266"/><ellipse cx="8.5" cy="8.5" rx="2.5" ry="2" fill="#17171a"/><ellipse cx="8.1" cy="7.9" rx="1.6" ry="1.1" fill="#626266"/></g></pattern>
+    <pattern id="pm" width="6" height="4.4" patternUnits="userSpaceOnUse"><ellipse cx="1.5" cy="1.1" rx="1.25" ry=".8" fill="#060607"/><ellipse cx="4.5" cy="3.3" rx="1.25" ry=".8" fill="#060607"/></pattern>
+    <clipPath id="cg"><path d="M722 228H842Q853 229 853 242V600Q853 617 838 617H803V452C803 402 771 366 724 358Q705 354 705 338V244Q705 228 722 228Z"/></clipPath>
+   </defs>
+   <!-- lens, strap rings -->
+   <path d="M92 60V34Q94 24 108 22H502Q516 24 519 34V60Z" fill="url(#gn)"/><path d="M108 22.5H502" stroke="#a9a9ad" stroke-width="1.2" opacity=".6"/>
+   <g fill="none" stroke="url(#gs)" stroke-width="7" stroke-linejoin="round"><path d="M44 170 8 172 4 178 8 184 44 185"/><path d="M826 214 880 216 885 222 880 228 826 229"/></g>
+   <!-- top plate -->
+   <path d="M36 164V64Q37 49 56 48H570Q588 47 592 33C599 9 632 0 694 0C782 0 836 12 843 60L847 164Z" fill="url(#gt)"/>
+   <path d="M37 64Q38 49.500 56 48.800H570Q589 48 593 34C600 10 632 .8 694 .8C780 .8 835 12 842 60" fill="none" stroke="#8d8d92" stroke-width="1.400" opacity=".75"/>
+   <path d="M592 47H806Q826 48 829 64V160" fill="none" stroke="#0a0a0b" stroke-width="1.600" opacity=".7"/>
+   <g stroke="#bdbdc0" stroke-width="1.700" fill="none"><ellipse cx="72" cy="88" rx="8" ry="4.600"/><path d="M58 88H86"/></g>
+   <!-- flash shoe -->
+   <path d="M98 72H242V200H98Z" fill="#101011"/><path d="M104 77H236V152H104Z" fill="#2a2a2c"/><path d="M118 82H222V148H118Z" fill="#1c1c1e"/><path d="M126 92H214" stroke="#060607" stroke-width="3"/>
+   <ellipse cx="170" cy="120" rx="15" ry="8" fill="#d9d9d6"/><ellipse cx="170" cy="119" rx="12" ry="6" fill="#f4f4f1"/>
+   <path d="M104 156H236L232 168H108Z" fill="#050506"/><path d="M130 160H210" stroke="#c9a86a" stroke-width="4" stroke-dasharray="2 2.200"/><path d="M104 176H236V196H104Z" fill="#262628"/><path d="M146 173H194V192H146Z" fill="#323235"/>
+   <path d="M98 72V200M242 72V200" stroke="#5b5b5f" stroke-width="2"/>
+   <!-- microphone -->
+   <path d="M256 71H460V146H256Z" fill="#303033" stroke="#0b0b0c" stroke-width="2"/><path d="M259 74H457V143H259Z" fill="url(#pm)"/>
+   <!-- the back -->
+   <path d="M244 160H684V213H36V164Q36 160 41 160H96V204H244Z" fill="url(#gb)"/><path d="M36 210H640V617H72Q36 617 36 583Z" fill="#0d0d0e"/>
+   <path d="M40 160.700H96M244 160.700H684" stroke="#77777c" stroke-width="1.500"/>
+   <path d="M684 158H796V198H684Z" fill="#070708"/><path d="M796 160H846V200H796Z" fill="#1d1d1f"/><path d="M797 160.700H846" stroke="#66666b" stroke-width="1.400"/>
+   <path d="M633 214 656 196H840Q853 197 853 212V600Q853 617 838 617H633Z" fill="url(#gr)"/><path d="M634 214 656.500 196.700H840Q851 198 852.500 210" fill="none" stroke="#88888d" stroke-width="1.500"/>
+   <path d="M633 214V617" stroke="#000" stroke-width="3"/>
+   <!-- grip -->
+   <g clip-path="url(#cg)"><path d="M700 220H860V620H700Z" fill="#303033"/><path d="M700 220H860V620H700Z" fill="url(#pg)"/><path d="M700 220H860V620H700Z" fill="url(#gg)"/></g>
+   <path d="M722 228H842M705 244Q705 228 722 228M705 338Q705 354 724 358C771 366 803 402 803 452V616" fill="none" stroke="#0a0a0b" stroke-width="2"/>
+   <!-- hinge and the flip screen -->
+   <g fill="url(#gh)"><rect x="36" y="214" width="60" height="131" rx="6"/><rect x="36" y="472" width="60" height="144" rx="22"/><path d="M36 480H96V560H36Z"/><rect x="36" y="350" width="69" height="117" rx="3"/></g>
+   <path d="M36 347.500H98M36 469.500H98" stroke="#000" stroke-width="3"/><path d="M40 351H102M40 473H94M42 215H94" stroke="#6c6c71" stroke-width="1" opacity=".7"/>
+   <rect x="98" y="212" width="532" height="389" rx="7" fill="#1b1b1d"/><rect x="103" y="217" width="522" height="379" rx="5" fill="url(#gl)" stroke="#6f6f74" stroke-width="1.200"/>
+   <rect x="98" y="350" width="8" height="117" fill="#222224"/><path d="M98 608H632" stroke="#000" stroke-width="8"/>
+   <rect x="159.500" y="243.500" width="436" height="328" fill="#000"/>
+   <!-- print -->
+   <g fill="#f1f0ee" font-family="Helvetica Neue,Helvetica,Arial,sans-serif" font-weight="700"><text x="274" y="192" font-size="20.500" textLength="63" lengthAdjust="spacingAndGlyphs">ZV-E10</text><text transform="translate(355 191.500) skewX(-14) scale(1.350 1)" font-size="17.500" fill="#98989c">4K</text></g>
+   <g transform="translate(634 290)"><path d="M13 1H23Q25 1 25 3V21Q25 23 23 23H13Q11 23 11 21V18.500H14V19.500H22V4.500H14V6H11V3Q11 1 13 1Z" fill="#f1f0ee"/><path d="M0 18Q1 10 9 9.500V5.500L17 12 9 18V14Q3 14 0 18Z" fill="#f1f0ee" stroke="#262628" stroke-width="1"/></g>
+   <g transform="translate(772 522)" fill="#f1f0ee"><circle cx="7" cy="5" r="3.600" fill="none" stroke="#f1f0ee" stroke-width="2"/><path d="M1 20V16Q1 11.500 7 11.500H10V14H7Q3.500 14 3.500 16V17.500H10V20Z"/><path d="M12 11 16 7.500H27L24 11ZM12 12.200H23.500V21.500H12ZM24.700 12 27.500 8.700V17.500L24.700 21Z"/></g>
+  </svg>
+  <div class="top">
+   <button class="b pow at" id="power" data-on="1" style="--x:560;--y:86;--w:74;--h:22" aria-label="Power"><i></i><b></b><em><u>OFF</u><u>ON</u></em></button>
+   <button class="b at" id="mode" style="--x:590;--y:134;--w:38;--h:21" aria-label="Movie or photo"><i></i><em><svg viewBox="0 0 24 18"><path d="M2 5h5l1.500-2.500h7L17 5h5v11H2z" fill="currentColor"/><circle cx="12" cy="10" r="3.300" stroke="#222" fill="none"/></svg>/<svg viewBox="0 0 24 18"><path d="M2 3.500h13v11H2zM16 9l6-4.500v9z" fill="currentColor"/></svg><span>/S&amp;Q</span></em></button>
+   <button class="b rec at" id="rec" style="--x:657;--y:90;--w:58;--h:32" aria-label="Record"><i></i></button>
+   <button class="b lev at" id="wide" style="--x:636;--y:27" aria-label="Zoom out, W"><span>W</span></button>
+   <button class="b shut at" id="shutter" style="--x:692;--y:26;--w:60;--h:33" aria-label="Shutter"><i></i></button>
+   <button class="b lev at" id="tele" style="--x:748;--y:27" aria-label="Zoom in, T"><span>T</span></button>
+   <button class="dial" id="dial" aria-label="Top dial. Drag it sideways"><i></i><b></b></button>
+   <button class="b at" id="c1" style="--x:792;--y:84;--w:46;--h:25" aria-label="C1, opens our menu"><i></i><svg viewBox="0 0 24 24"><g fill="currentColor" stroke="none"><circle cx="15.500" cy="9" r="3.200"/><path d="M9.500 18q0-5 6-5t6 5zM3 18v-3.500h2V18zM6 18v-5.500h2V18z"/></g></svg><em>C1</em></button>
+  </div>
+  <div class="lcd"><div class="glass" id="glass" role="application" aria-label="Camera screen. Tap and swipe on it">
+   <div class="view" id="view"><img src="scene.jpg" alt="" draggable="false"><i id="warm"></i></div>
+   <canvas id="sony"></canvas><canvas id="ui" width="640" height="480"></canvas>
+   <div id="load"><span id="loadtext">Loading the camera</span><progress id="bar" max="1" value="0"></progress></div>
+  </div></div>
+  <div class="back">
+   <button class="b at" id="menu" style="--x:667;--y:259;grid-area:menu" aria-label="MENU"><i></i><em>MENU</em></button>
+   <button class="b at" id="fn" style="--x:667;--y:337;grid-area:fn" aria-label="Fn"><i></i><span>Fn</span></button>
+   <div class="ring" id="ring" style="grid-area:ring"><div class="well"><div class="rim"></div><div class="face"></div></div>
+    <button class="n" data-k="0" aria-label="Up, DISP">DISP</button>
+    <button class="e" data-k="1" aria-label="Right, ISO">ISO</button>
+    <button class="s" data-k="2" aria-label="Down, brightness"><svg viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" fill="currentColor" stroke="none"/><path d="M22 2 2 22M5.500 8.500h6M8.500 5.500v6M13.500 17.500h5.500" stroke="#222"/></svg></button>
+    <button class="w" data-k="3" aria-label="Left, self-timer and drive"><svg viewBox="0 0 24 24" style="stroke-width:3"><path d="M13 4a9 9 0 1 1-9.500 6.500M13 1v6"/><path d="M12.500 13.500 5.500 5.500" style="stroke-width:4.200;stroke-linecap:butt"/></svg><svg viewBox="0 0 24 24" style="stroke-width:2.400;stroke-linejoin:miter"><rect x="1.500" y="3" width="15" height="12"/><path d="M19.500 7v11h-13M23 10.500V21.500H10"/></svg></button>
+    <button class="ok" id="ok" aria-label="OK, center button"></button></div>
+   <button class="b at" id="play" style="--x:666;--y:562;grid-area:play" aria-label="Play"><i></i><svg viewBox="0 0 24 24"><rect x="1.500" y="4" width="21" height="16" stroke-width="2.200"/><path d="m9.500 8 7 4-7 4z" fill="currentColor"/></svg></button>
+   <button class="b at" id="del" style="--x:751;--y:562;grid-area:del" aria-label="Delete"><i></i><svg viewBox="0 0 24 24"><path d="M3 6.500 21 3.500M10 5l-.3-2 3.600-.6.400 1.900" /><path d="M4.500 8.500h15l-1.500 13h-12z" fill="currentColor" stroke-width="1"/><path d="M9 11l.5 8M12 11v8M15 11l-.5 8" stroke="#222" stroke-width="1.500"/></svg></button>
+  </div>
+ </div>
+ <footer>
+  <div><h1>A new UI for the ZV-E10, without flashing the firmware</h1><p class="say" id="say" aria-live="polite">Loading the camera.</p></div>
+  <div class="sw"><button id="goal" aria-pressed="false">Planned settings</button><button id="music" aria-pressed="true">Music</button><button id="mac" aria-pressed="true">RawCam cable</button></div>
+  <p class="note">The menu and the wheel are the real plugin code. Sony's firmware stays as it is. It has not run on a real camera yet. <span>RawCam cable = what the wheel can do with the Mac connected. Planned settings = also shows what nobody can read from the camera so far. Sony's own pages and the line with 1/125 are only drawn. Not made by Sony. </span><a href="https://github.com/paulkjr/zv-e10-rawcam/tree/main/screen">About it, and the code</a></p>
+ </footer>
+</main>
+<script src="demo.js"></script>
+</body>
+</html>
