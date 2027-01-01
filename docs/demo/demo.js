@@ -3,7 +3,7 @@
 {
 const $ = id => document.getElementById(id), W = 640, H = 480;
 const KEY = { menu: 0x150100F0, fn: 0x15010100, play: 0x150100D0, del: 0x150100E0, c1: 0x150102A0, shutter: 0x15010020, wide: [0x15010210, 0x15010214], tele: [0x15010200, 0x15010204], ring: [0x15010050, 0x15010070, 0x15010060, 0x15010080] };
-const GET = { home: 0, menu: 1, mode: 2, profile: 3, look: 5, strength: 6, away: 7, wheel: 8, drawer: 9, recording: 10, movie: 12, bright: 14, view: 15, kelvin: 4, raw: 11, goal: 18, menuPress: 19, iso: 30, shutter: 31, f: 32, ev: 33 };
+const GET = { home: 0, menu: 1, mode: 2, profile: 3, look: 5, strength: 6, away: 7, wheel: 8, drawer: 9, recording: 10, movie: 12, bright: 14, view: 15, kelvin: 4, raw: 11, goal: 18, menuPress: 19, signs: 22, remote: 23, iso: 30, shutter: 31, f: 32, ev: 33 };
 const SET = { ready: 0, recording: 10, raw: 11, movie: 12, sound: 20, body: 21, battery: 22, cameraMenu: 23, playback: 24, iso: 30, shutter: 31, f: 32, ev: 33, goal: 40 };
 const glass = $("glass"), ui = $("ui").getContext("2d"), sony = $("sony"), sc = sony.getContext("2d"), image = ui.createImageData(W, H), out = new Uint32Array(image.data.buffer);
 let cam = null, screen = null, seen = -1, on = true, page = "", pick = "", focus = null, last = 0, dirty = true, sonyOnly = false;
@@ -21,7 +21,7 @@ function drawSony() {
   sc.setTransform(w / W, 0, 0, h / H, 0, 0); sc.clearRect(0, 0, W, H); sc.fillStyle = "#000"; sc.fillRect(0, 0, W, 34); sc.fillRect(0, 394, W, 86);
   const text = (s, x, y, size, color = "#fff", align = "left") => { sc.font = `500 ${size}px "Helvetica Neue", Helvetica, Arial, sans-serif`; sc.fillStyle = color; sc.textAlign = align; sc.fillText(s, x, y); };
   if (page) { sc.fillStyle = page === "play" ? "#000a" : "#0b0b0c"; sc.fillRect(0, 0, W, H); text(OWN[page][0], 320, 224, 30, "#fff", "center"); text("Only on the real camera. " + OWN[page][1], 320, 262, 20, "#a9a8a4", "center"); return; }
-  const m = cam ? cam.demo_get(GET.mode) : 4, hot = "#ff9a3c";
+  const m = cam ? cam.demo_get(GET.mode) : 4, hot = "#ff9a3c"; if (cam && !cam.demo_get(GET.signs) && !pick) return;      // our screen has switched Sony's own signs off
   text(value("shutter"), 70, 463, 25); text("F" + value("f"), 215, 463, 25); text(value("ev"), 350, 463, 25, pick === "ev" ? hot : "#fff"); text("ISO " + value("iso"), 500, 463, 25, pick === "iso" ? hot : "#fff");
   sc.strokeStyle = "#fff"; sc.lineWidth = 2; sc.strokeRect(591, 10, 33, 15); sc.fillStyle = "#fff"; sc.fillRect(625, 14, 2, 7); sc.fillRect(594, 13, 20, 9);
   if (sonyOnly) { text(["", "P", "A", "S", "M"][m] || "Auto", 16, 26, 22); text("60p 50M", 64, 26, 20); }
@@ -114,7 +114,7 @@ flip($("music"), v => cam.demo_set(SET.sound, v)); flip($("mac"), v => cam.demo_
 
 /* ---- one line that says what works right now */
 let said = ""; function say() {
-  const g = n => cam.demo_get(n), t = !on ? "The camera is off. Press the ON button." : page ? "This page is Sony's, so it is empty here. The same button goes back." : pick ? "Sony's own value. Turn the ring, OK closes it." : g(GET.menu) ? "Tap, swipe, or use the ring: arrows move, OK opens. C1 closes the menu." : g(GET.wheel) ? "Turn the ring or roll the numbers with a finger. Left and right change the value." : g(16) & 128 ? "Only the picture. DISP brings the info back." : g(21) === 1 ? "Guide lines. DISP again: the level." : g(21) === 2 ? "The level: green = straight. DISP again: only the picture." : sonyOnly ? (g(GET.away) ? "Sony's screen for a moment. The new one comes back by itself." : "Now only Sony's screen. C1 brings the new one back.") : g(18) ? "Scroll or tap 5200K, 1/125, F1.4, ISO, M or PP8: the wheel. DISP: guide lines, level, nothing. C1: menu." : g(GET.raw) ? "Scroll or tap 5200K, 1/125, F1.4 or ISO 500: the wheel. DISP: guide lines, only the picture. C1: menu." : "Without RawCam: the wheel turns M, PP8 and the look. The rest is only shown. C1: menu.";
+  const g = n => cam.demo_get(n), t = !on ? "The camera is off. Press the ON button." : page ? "This page is Sony's, so it is empty here. The same button goes back." : pick ? "Sony's own value. Turn the ring, OK closes it." : g(GET.menu) ? "Tap, swipe, or use the ring: arrows move, OK opens. MENU closes it." : g(GET.wheel) ? "Turn the ring or roll the numbers with a finger. Left and right change the value." : g(16) & 128 ? "Only the picture. DISP brings the info back." : g(21) === 1 ? "Guide lines. DISP again: the level." : g(21) === 2 ? "The level: green = straight. DISP again: only the picture." : sonyOnly ? (g(GET.away) ? "Sony's screen for a moment. The new one comes back by itself." : "Now only Sony's screen. C1 brings the new one back.") : g(18) ? "Scroll or tap 5200K, 1/125, F1.4, ISO, M or PP8: the wheel. DISP: guide lines, level, nothing. MENU: our menu." : g(GET.raw) ? "The values come from RawCam on the Mac. Scroll or tap one: the wheel. DISP: guide lines, only the picture. MENU: our menu." : "The values come from the camera itself. Turn the ring, or scroll or tap one: the wheel. DISP: guide lines, only the picture. MENU: our menu.";
   if (t !== said) { said = t; $("say").textContent = t; }
 }
 
@@ -129,7 +129,7 @@ function loop(t) {
     slow = t; const mp = cam.demo_get(GET.menuPress); if (mp !== menuSeen) { menuSeen = mp; if (page !== "menu") { page = ""; own("menu", 1); } }
     paintLook(); const away = cam.demo_get(GET.away), so = !page && !pick && !cam.demo_get(GET.menu) && !cam.demo_get(GET.home); if (so !== sonyOnly) { sonyOnly = so; dirty = true; }
     if (pick && !away) { pick = ""; dirty = true; } if (focus) { dirty = true; if (t - focus.t > 1600) focus = null; }
-    const st = [cam.demo_get(GET.mode), cam.demo_get(GET.iso), cam.demo_get(GET.shutter), cam.demo_get(GET.f), cam.demo_get(GET.ev), glass.clientWidth, devicePixelRatio].join(); if (st !== was) { was = st; dirty = true; } say();
+    const st = [cam.demo_get(GET.mode), cam.demo_get(GET.iso), cam.demo_get(GET.shutter), cam.demo_get(GET.f), cam.demo_get(GET.ev), cam.demo_get(GET.signs), glass.clientWidth, devicePixelRatio].join(); if (st !== was) { was = st; dirty = true; } say();
     if (Math.random() < .01) { cam.demo_set(SET.body, 360 + Math.round(Math.random() * 14)); cam.demo_set(SET.battery, 308 + Math.round(Math.random() * 9)); }
   }
   if (dirty) { dirty = false; drawSony(); }
@@ -138,7 +138,7 @@ function loop(t) {
 /* ---- start */
 async function start() {
   const r = await fetch("camera.wasm"); if (!r.ok) throw Error("file " + r.status);
-  const all = 2047251, parts = []; let n = 0; if (r.body) { const rd = r.body.getReader(); for (;;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); n += value.length; $("bar").value = Math.min(1, n / all); } } else parts.push(new Uint8Array(await r.arrayBuffer()));
+  const all = 2177930, parts = []; let n = 0; if (r.body) { const rd = r.body.getReader(); for (;;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); n += value.length; $("bar").value = Math.min(1, n / all); } } else parts.push(new Uint8Array(await r.arrayBuffer()));
   const bytes = new Uint8Array(await new Blob(parts).arrayBuffer()), m = await WebAssembly.compile(bytes), dec = new TextDecoder(), env = {}; let mem;
   for (const { name } of WebAssembly.Module.imports(m)) env[name] = name === "js_log" ? (p, l) => { if (window.camlog) console.log(dec.decode(new Uint8Array(mem.buffer, p, l))); } : name === "missing" ? () => {} : name.startsWith("fmod") ? (a, b) => a % b : Math[name] || Math[name.replace(/f$/, "")];
   const x = (await WebAssembly.instantiate(m, { env })).exports; mem = x.memory; x.demo_boot(); cam = x; screen = new Uint16Array(mem.buffer, x.demo_screen(), W * H);

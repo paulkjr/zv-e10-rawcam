@@ -3,6 +3,7 @@ static NSDictionary<NSString *, NSString *> *okieIcons() {
     static NSDictionary *d = @{
         @"thermo": @"<path d=\"M14 14.6V5.5a2 2 0 0 0-4 0v9.1a4 4 0 1 0 4 0z\"/><path d=\"M12 10v7\"/>",
         @"devices": @"<path d=\"M11 19.5H6a2 2 0 0 1-2-2v-12a2 2 0 0 1 2-2h9.5a2 2 0 0 1 2 2V7\"/><rect x=\"13.5\" y=\"9.5\" width=\"7\" height=\"11\" rx=\"1.8\"/><path d=\"M16.4 18.2h1.2\"/>",
+        @"wifi": @"<path d=\"M4 9.6a12 12 0 0 1 16 0M6.9 12.9a7.700 7.700 0 0 1 10.200 0M9.800 16.100a3.500 3.500 0 0 1 4.400 0\"/><circle cx=\"12\" cy=\"18.800\" r=\".7\"/>",
         @"battery": @"<rect x=\"3\" y=\"7.5\" width=\"15\" height=\"9\" rx=\"2.5\"/><path d=\"M21 10.7v2.6M6.5 10.5v3M9.5 10.5v3\"/>",
         @"follow": @"<path d=\"M4 8.5V5h3.5M16.5 5H20v3.5M20 15.5V19h-3.5M7.5 19H4v-3.5\"/><circle cx=\"12\" cy=\"9.6\" r=\"2.3\"/><path d=\"M7.7 16.6a4.4 4.4 0 0 1 8.6 0\"/>",
         @"call": @"<rect x=\"3\" y=\"5\" width=\"18\" height=\"14\" rx=\"3\"/><circle cx=\"12\" cy=\"10.6\" r=\"2.2\"/><path d=\"M8 19v-.6a4 4 0 0 1 8 0v.6\"/>",

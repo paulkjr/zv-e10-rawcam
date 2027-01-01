@@ -9,6 +9,7 @@
 * On firmware 2.03 there is no full backup of the camera to go back to.
 * **Never set the 120p movie settings while RAW runs.** My camera most likely crashed from it.
 * **A real live of several hours is not tested yet.** My longest run was about 9 hours in one piece at 60 with 0 lost pictures, but at night, without a stream. Have a second camera or scene ready.
+* **The [new camera screen](../screen) is newer than the rest.** It runs on my camera since December 31, 2026. Its Wi-Fi remote has not been tried on a real camera yet.
 * **USB powers the camera, but not fully.** In those 9 hours the battery went from 93% to 72%.
 
 ## What it cannot do

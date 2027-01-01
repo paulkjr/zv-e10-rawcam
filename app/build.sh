@@ -22,7 +22,7 @@ cat > "$A/Contents/Info.plist" <<'P'
 <key>CFBundleIdentifier</key><string>com.paulk.rawcam</string><key>CFBundleName</key><string>RawCam</string>
 <key>CFBundleExecutable</key><string>RawCam</string><key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.4.0</string><key>CFBundleIconFile</key><string>AppIcon</string><key>CFBundleIconName</key><string>AppIcon</string><key>NSHighResolutionCapable</key><true/>
-<key>NSLocalNetworkUsageDescription</key><string>So your iPad and iPhone can find RawCam by the name rawcam.local.</string>
+<key>NSLocalNetworkUsageDescription</key><string>So RawCam can reach your camera over Wi-Fi, and your iPad and iPhone can find RawCam.</string>
 </dict></plist>
 P
 codesign -s - -f "$A" 2>/dev/null

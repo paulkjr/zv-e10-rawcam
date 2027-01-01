@@ -24,7 +24,7 @@ struct Link {
         turn = (pick + 1) % many; const int k = kind(pick); told[k] = value(k); return (uint32_t)k << 26 | told[k];
     }
     void hear(uint32_t w) {      // USB thread. A wish comes many times, only a new one counts
-        const int k = w >> 26; const uint32_t v = w & 0xFFFFF; if (k < L_ISO || k > L_KELVIN || heard[k] == w) return; heard[k] = w; told[k] = 1u << 31;      // the answer goes out with the next call
+        const int k = w >> 26; const uint32_t v = w & 0xFFFFF; if (k >= 32) { air.hear(w); return; } if (k < L_ISO || k > L_KELVIN || heard[k] == w) return; heard[k] = w; told[k] = 1u << 31;      // the answer goes out with the next call
         if (k == L_KELVIN) { say("turned on the camera: warmth %u K", v); linkWarm = (int)v; return; }
         const int c = k - L_ISO + ISO; if (camNow[c] < 0) return; std::vector<int64_t> all; { std::lock_guard<std::mutex> l(listMu); all = allowed[c]; } if (c == FSTOP && !(newer && all.size() > 1)) all.assign(std::begin(FSTOPS), std::end(FSTOPS));
         int64_t best = -1; double far = 1e9; for (int64_t o : all) { const uint32_t n = numberOf(k, o); if (!n) continue; const double d = n == v ? 0 : n == L_AUTO || v == L_AUTO ? 1e6 : fabs(log((double)n / v)); if (d < far) { far = d; best = o; } }

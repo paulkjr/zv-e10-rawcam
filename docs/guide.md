@@ -99,6 +99,16 @@ To hear it or use it in another app, press **FaceTime** and pick an output behin
 
 *At 30 this works with the maker's plugin. At 60 it needs [the changed plugin](../plugin), version 0.4.0.*
 
+## The camera over Wi-Fi, without the cable
+
+**Not tried on a real camera yet.** This needs the plugin with the [new camera screen](../screen).
+
+1. On the camera: SYSTEM, **Wi-Fi remote**, and pick your Wi-Fi.
+2. Plug the USB cable in one time. RawCam learns the camera's address and key by itself and keeps them in the file `air_key`, which only your user can read.
+3. Pull the cable out. After about 3 seconds RawCam goes on over Wi-Fi: ISO, shutter, f-stop, color temperature, and the camera's own screen where the live picture was. Focus and RAW need the cable.
+
+The switch is the **Wi-Fi** button behind the glass icon. For your phone and iPad, scan the code on the camera's screen.
+
 ## RawCam on your iPhone and iPad
 
 RawCam on the Mac serves the page itself, and Safari opens it. No app to install, no account.

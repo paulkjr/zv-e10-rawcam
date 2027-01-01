@@ -56,14 +56,18 @@
 ## New: a new UI for the camera, without flashing the firmware
 
 <p align="center">
-  <a href="https://paulkjr.github.io/zv-e10-rawcam/demo/"><img src="docs/camera-screen.webp" width="620" alt="The new screen for the ZV-E10 in the demo: turning a wheel for color temperature and ISO, the menu, guide lines, and only the picture"></a>
+  <a href="https://paulkjr.github.io/zv-e10-rawcam/demo/"><img src="docs/camera-screen.webp" width="620" alt="The new screen for the ZV-E10 in the demo: turning a wheel for color temperature, shutter and ISO, the menu, guide lines, and only the picture"></a>
 </p>
 
 **[▶ Try it in your browser](https://paulkjr.github.io/zv-e10-rawcam/demo/)** Touch it like a real camera, on a phone or a computer. Nothing to install.
 
-A new main screen and menu, with a wheel for color temperature, ISO, shutter and f-stop. Turn it on the camera, and RawCam follows. **Sony's firmware stays as it is:** the plugin loads when the camera starts, and it can be taken off again.
+A new main screen and menu, with a wheel for shutter, f-stop, exposure, ISO and color temperature. Turn the ring on the camera and the wheel comes in. It works alone, and RawCam follows it when the cable is in. **Sony's firmware stays as it is:** the plugin loads when the camera starts, and it can be taken off again.
 
-**It has not run on a real camera yet.** You can try it here, read it and build it. My camera is next. [What it does, and how to build it](screen)
+**It runs on my ZV-E10 now**, together with 60 fps RAW. So far that is one camera, so: your risk.
+
+**Also new, but only tested on the computer: a Wi-Fi remote.** Scan a code on the camera, and your phone or iPad gets the wheel without a cable. RawCam can use it too. **I have not tried it with a real camera and a phone yet.**
+
+[What it does, what is not proven, and how to build it](screen)
 
 ## What makes it different
 

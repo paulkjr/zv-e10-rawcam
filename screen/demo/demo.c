@@ -8,6 +8,9 @@
 #include "include/zvp_link.h"
 #include "include/zvp_settings.h"
 #include "src/ui/level.h"
+#include "src/zvp_exposure_sony.h"
+#include "src/zvp_pc_remote.h"
+#include "src/zvp_sony_layers.h"
 #include <stdarg.h>
 #include <stdio.h>
 #define OUT __attribute__((used, noinline))
@@ -51,11 +54,36 @@ bool host_iauto(uint8_t c, bool *o) { (void)c; *o = cam_exp == 0; return true; }
 bool host_exp_mode(int32_t *o) { *o = cam_exp; return cam_exp >= 0; }
 bool host_pp(int *o) { *o = cam_pp; return cam_pp >= 0; }
 bool host_wb(zvp_wb_state_t *o) { *o = cam_wb; return cam_wb.valid; }
-/* ISO, shutter, f-stop, exposure: places in the lists of zvp_exposure.c. On the real camera nobody knows yet where these numbers are */
+/* ISO, shutter, f-stop, exposure: places in the lists of zvp_exposure.c. Handed out the way the camera does it: numbered questions and orders, see zvp_exposure_sony.h */
 static int cam_ex[ZVP_EXP_COUNT] = {8, 15, 0, 6};
-static int ex_read(zvp_exp_t k) { return k == ZVP_EXP_KELVIN ? cam_wb.mode == 12 ? (cam_wb.kelvin - 2500) / 100 : -1 : cam_ex[k]; }
-static bool ex_put(zvp_exp_t k, int i) { if (k == ZVP_EXP_KELVIN) { cam_wb.mode = 12; cam_wb.kelvin = 2500 + 100 * i; } else cam_ex[k] = i; return true; }
-static const zvp_exp_ops_t EX = {.read = ex_read, .put = ex_put, .knows = 31, .key = {[ZVP_EXP_ISO] = ZVP_KEY_RIGHT, [ZVP_EXP_COMP] = ZVP_KEY_DOWN}};
+static int number(const char *t) { int v = 0, after = -1; if (t[0] == '1' && t[1] == '/') t += 2; for (; *t; t++) if (*t == '.') after = 0; else { v = v * 10 + *t - '0'; if (after >= 0) after++; } return after < 0 ? v * 10 : v; }      /* in tenths */
+static int cam_ask(int q, size_t n, const unsigned long *k, int *v, bool *ok) {
+    int hit = 0; for (size_t i = 0; i < n; i++) { bool g = true; int x = 0; switch (q * 1000 + (int)k[i]) {
+        case 53440: x = 1; break; case 53441: x = number(zvp_exp_raw_text(ZVP_EXP_SHUTTER, cam_ex[ZVP_EXP_SHUTTER])) / 10; break; case 52437: x = number(zvp_exp_raw_text(ZVP_EXP_FSTOP, cam_ex[ZVP_EXP_FSTOP])) * 10; break;
+        case 72500: x = cam_ex[ZVP_EXP_ISO] ? 10 + cam_ex[ZVP_EXP_ISO] : 58; break; case 72498: case 72501: x = 11; break; case 72502: x = 36; break;
+        case 51430: x = cam_ex[ZVP_EXP_COMP] - 6; break; case 51433: x = 2; break; default: g = false; } v[i] = x; ok[i] = g; hit += g; } return hit; }
+static int in(int v, int n) { return v < 0 ? 0 : v >= n ? n - 1 : v; }
+static bool cam_order(unsigned long q, unsigned long k, int v) { if (q == 44 && k == 424) cam_ex[ZVP_EXP_SHUTTER] = in(cam_ex[ZVP_EXP_SHUTTER] + v, 31); else if (q == 45 && k == 423) cam_ex[ZVP_EXP_FSTOP] = in(cam_ex[ZVP_EXP_FSTOP] + v, 22); else if (q == 63 && k == 494) cam_ex[ZVP_EXP_ISO] = v == 58 ? 0 : in(v - 10, 27); else return false; return true; }
+static void cam_tell(int item, int v) { (void)item; (void)v; }
+static bool cam_ev(int thirds) { cam_ex[ZVP_EXP_COMP] = in(thirds + 6, 13); return true; }
+static bool kel_can(void) { return true; }
+static int kel_read(void) { return cam_wb.mode == 12 ? cam_wb.kelvin : 0; }
+static bool kel_put(int k) { cam_wb.mode = 12; cam_wb.kelvin = k; return true; }
+static bool cam_batt(int *p) { *p = 87; return true; }
+static const zvp_sony_way_t NUMBERS = {cam_ask, cam_order, cam_tell, cam_ev, kel_can, kel_read, kel_put, cam_batt};
+/* Sony's own signs lie on layers of their own, ours switches them off and on. The page for the USB cable tells that the Mac is there */
+static int mac_in, pc_off; static bool lay_lit[3] = {true, true, true};
+static int lay_count(void) { return 3; }
+static const char *lay_name(int l) { return l == 0 ? "ViewDummyBlack" : l == 1 ? "ViewStlrec" : mac_in ? pc_off ? "ViewUsbMassStorage" : "ViewUsbRemotePc" : NULL; }
+static bool lay_page(int l, uint32_t *what, const char **name) { *name = lay_name(l); *what = (uint32_t)(l + 1 + (l == 2 ? pc_off : 0)); return *name != NULL; }
+static bool lay_is(int l) { return lay_lit[l]; }
+static bool lay_light(int l, bool on) { lay_lit[l] = on; return true; }
+static const zvp_layers_way_t LAYERS = {lay_count, lay_page, lay_is, lay_light};
+/* PC Remote, Sony's own switch: 0 = on */
+static int pc_read(int item) { return item == 206 ? pc_off : 0; }
+static bool pc_grey(void) { return false; }
+static bool pc_put(int v) { pc_off = v; return true; }
+static const zvp_remote_way_t PC = {pc_read, pc_grey, pc_put, zvp_layers_cable};
 /* all of Sony's settings. all_work = 0: like on the camera today, nobody knows where it keeps them */
 static uint8_t cam_set[ZVP_S_COUNT]; static int all_work = 1, menu_presses;
 bool host_focus_read(int32_t *o) { for (unsigned i = 0; i < 2u * ZVP_FOCUS_KINDS; i++) o[i] = ZVP_REMOTE_NOTHING; o[2 * ZVP_FOCUS_MODE] = cam_set[ZVP_S_FOCUS_AREA] == 1 ? 11 : cam_set[ZVP_S_FOCUS_AREA] == 5 ? 4 : 1; o[2 * ZVP_FOCUS_ZONE] = cam_set[ZVP_S_ZONE] + 1; return cam_ready; }
@@ -66,7 +94,7 @@ static bool menu_key(bool down) { menu_presses += down; return true; }          
 static const zvp_set_ops_t WORKS = {set_read, set_put, menu_key}, TODAY = {NULL, NULL, menu_key};
 /* somebody holds the camera: it is never quite still */
 float sinf(float); static bool tilt(int *r, int *p) { *r = (int)(26 * sinf((float)(vms % 1000000u) / 2300)); *p = (int)(13 * sinf((float)(vms % 1000000u) / 3700)); return true; }
-static void works(int yes) { all_work = yes; zvp_set_ops(yes ? &WORKS : &TODAY); zvp_exp_set_ops(yes ? &EX : NULL); zvp_level_set_source(yes ? tilt : NULL); }
+static void works(int yes) { all_work = yes; zvp_set_ops(yes ? &WORKS : &TODAY); zvp_level_set_source(yes ? tilt : NULL); }
 /* the drawing clock: 30 a second, 60 only while the plugin asks for it */
 static _Alignas(8) uint8_t sony_clock[0x500]; static uint64_t clock_us(void) { uint64_t v; memcpy(&v, sony_clock + 16, 8); return v; }
 static double frac; void zvp_runtime_ui_frame_tick(void); void load_prefs_and_apply(void);
@@ -110,7 +138,7 @@ OUT int demo_get(int w) {
     case 0: return rt->input.home_visible; case 1: return rt->input.menu_visible; case 2: return cam_exp; case 3: return cam_pp; case 4: return rt->craw.usb_stream_active ? mac_k : cam_wb.mode == 12 ? cam_wb.kelvin : 5200; case 5: return (int)rt->lut.active_sel;
     case 6: return rt->lut.active_sel ? rt->lut.adjust[rt->lut.active_sel].strength10 : 0; case 7: { uint32_t u = __atomic_load_n(&rt->input.home_away_until, __ATOMIC_ACQUIRE); return u != 0u && (int32_t)(u - (uint32_t)vms) > 0; }
     case 8: return zvp_home_dial_is_open(); case 9: return rt->input.lut_drawer_open; case 10: return cam_now.recording; case 11: return rt->craw.usb_stream_active; case 12: return cam_now.movie_mode; case 13: return zvp_ui_cam_is_open();
-    case 14: return rt->color_cal.active_bright; case 15: return rt->color_cal.monitor_lut; case 16: return rt->info_hide; case 17: return (int)cam_wb.mode; case 18: return all_work; case 19: return menu_presses; case 21: return rt->info_see;
+    case 14: return rt->color_cal.active_bright; case 15: return rt->color_cal.monitor_lut; case 16: return rt->info_hide; case 17: return (int)cam_wb.mode; case 18: return all_work; case 19: return menu_presses; case 21: return rt->info_see; case 22: return lay_lit[1]; case 23: return !pc_off;
     case 30: case 31: case 32: case 33: return cam_ex[w - 30]; }
     return -1;
 }
@@ -118,10 +146,11 @@ OUT const char *demo_text(int k) { return k < 0 || k >= ZVP_EXP_KELVIN ? "" : zv
 OUT void demo_set(int w, int v) {
     switch (w) {
     case 30: case 31: case 32: case 33: { int n = zvp_exp_places((zvp_exp_t)(w - 30)); cam_ex[w - 30] = v < 0 ? 0 : v >= n ? n - 1 : v; break; }
-    case 40: works(v != 0); break; case 0: cam_ready = v; break; case 3: cam_pp = v; break; case 4: cam_wb.kelvin = v; break; case 7: __atomic_store_n(&rt->input.home_away_until, 0u, __ATOMIC_RELEASE); break; case 10: cam_now.recording = v; break; case 11: rt->craw.usb_stream_active = v; if (!v) zvp_link_gone(); break;
+    case 40: works(v != 0); break; case 0: cam_ready = v; break; case 3: cam_pp = v; break; case 4: cam_wb.kelvin = v; break; case 7: __atomic_store_n(&rt->input.home_away_until, 0u, __ATOMIC_RELEASE); break; case 10: cam_now.recording = v; break; case 11: mac_in = v; rt->craw.usb_stream_active = v && !pc_off; if (!rt->craw.usb_stream_active) zvp_link_gone(); break;
     case 12: cam_now.movie_mode = v; break; case 20: mic_on = v; break; case 21: rt->temp_box_c10 = v; break; case 22: rt->temp_batt_c10 = v; break; case 23: cam_now.camera_menu = v; break; case 24: cam_now.playback = v; break; case 25: zvp_runtime_save_prefs(); break; }
 }
 OUT void demo_boot(void) {
+    zvp_sony_set_way(&NUMBERS); zvp_layers_set_way(&LAYERS); zvp_remote_set_way(&PC);
     static const char *const N[] = {"Off", "Warm", "Cool", "Film", "Teal", "Fade", "Mono", "Night"};
     static const zvp_fbrk_platform_ops_t a; static const zvp_dexp_platform_ops_t b; static const zvp_pose_platform_ops_t c;
     rt = zvp_runtime_get(); vt[4] = (uintptr_t)f_rowb;

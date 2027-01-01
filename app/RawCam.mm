@@ -125,6 +125,7 @@ static std::atomic<bool> quitting{false};
 static std::mutex statusMu; static std::string status = "starting";
 static std::atomic<uint32_t> camDrops{0}, lostSeq{0}, camSeq{0}, queued{0}; static std::atomic<int> oldBy{0};
 static const int64_t FSTOPS[] = {140, 160, 180, 200, 220, 250, 280, 320, 350, 400, 450, 500, 560, 630, 710, 800, 900, 1000, 1100, 1300, 1400, 1600};
+#include "air.h"
 #include "link.h"
 static void setStatus(const std::string &s) {
     std::lock_guard<std::mutex> l(statusMu);
@@ -186,6 +187,7 @@ struct Camera {
         if (!ctx) libusb_init(&ctx);
         h = libusb_open_device_with_vid_pid(ctx, 0x054C, 0x0D97);
         if (!h) return fail("waiting for the camera (USB mode: PC Remote)");
+        air.usb = true; for (int i = 0; i < 100 && air.live; i++) usleep(10000);      // the cable goes first: the Wi-Fi side lets go of the values before this one writes them
         int sp = libusb_get_device_speed(libusb_get_device(h));
         say("USB link: %s", sp >= LIBUSB_SPEED_SUPER ? "5 Gbps or more" : "480 Mbps (USB 2, too slow for 30 fps)");
         libusb_config_descriptor *cfg = nullptr;
@@ -495,7 +497,7 @@ struct Camera {
 };
 
 static void cameraThread() {
-    for (int k = 0; k < NPROP; k++) { camNow[k] = -1; camWant[k] = -1; }
+    if (!air.live) for (int k = 0; k < NPROP; k++) { camNow[k] = -1; camWant[k] = -1; }
     pthread_setname_np("camera"); pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     Camera c;
     while (!quitting) {
@@ -523,7 +525,8 @@ static void cameraThread() {
             }
         }
         if (!quitting) setStatus(c.err); const bool cut = (c.kind == FAST || c.onAir) && !quitting; const std::string why = c.err;
-        c.close(); if (cut) toPacked("the connection broke (" + why + ")"); for (int k = 0; k < NPROP; k++) { camNow[k] = -1; camWant[k] = -1; }
+        c.close(); if (cut) toPacked("the connection broke (" + why + ")"); if (!air.live) for (int k = 0; k < NPROP; k++) { camNow[k] = -1; camWant[k] = -1; }
+        if (air.usb) { air.usbAt = now(); air.usb = false; }
         for (int i = 0; i < 20 && !quitting; i++) usleep(100000);
     }
     if (c.ctx) libusb_exit(c.ctx);
@@ -603,6 +606,7 @@ static Mode modeOf(int gamma, int colour) {
 #include "okie_ui.h"
 #include "okie_dock.h"
 #include "areas.h"
+#include "air_view.h"
 #import "okie_curve.h"
 #include "okie_code.h"
 #include "remote.h"
@@ -687,6 +691,7 @@ static NSString *const FAVS = @"Favorites";      // the first LUT folder
     Tap *remoteBtn, *remoteFresh, *remoteX; Board *remoteCard, *remotePaper; NSImageView *remoteCode; NSTextField *remoteTitle, *remoteNote, *remoteLink; Segments *remotePick;
     // the camera for FaceTime and other apps, and the sound (camout.h, camout_app.h)
     CamOut camOut; std::atomic<int> camShape, tallTurn; std::atomic<bool> cutWide, cutTall; std::atomic<double> camUp, camSide; std::atomic<bool> camSeen; id<MTLComputePipelineState> camPipe; CVMetalTextureCacheRef camCache; CVPixelBufferPoolRef camPool; int camPoolW; CVPixelBufferRef camOnCard; NSString *camShot, *soundName;
+    AirScreen *airScreen; Board *airCard; Segments *airPick; NSTextField *airTitle, *airNote; Tap *airBtn, *airForget, *airX;
     Tap *camBtn, *camX, *camSound; Board *camCard, *camScreen; CALayer *camLayer; Segments *camPick, *camFit; Slide *camSlide; NSTextField *camTitle, *camNote, *soundTitle, *soundNote;
     id<MTLDevice> dev; id<MTLCommandQueue> q;
     std::mutex pmu;                                              // guards everything the picture thread borrows from the window
@@ -743,7 +748,7 @@ static NSString *const FAVS = @"Favorites";      // the first LUT folder
         NSTextCheckingResult *m = [rx firstMatchInString:l options:0 range:NSMakeRange(0, l.length)]; if (!m) return [NSString stringWithFormat:@"%d: A slider line looks like this:  SLIDER(name, \"Name on the page\", 0, 1, 0.5, 0.01)", n];
         auto g = [&](int k) { NSRange q = [m rangeAtIndex:k]; return q.length && q.location != NSNotFound ? [l substringWithRange:q] : @""; }; Adj a = {g(1), g(2), g(7), g(3).doubleValue, g(4).doubleValue, g(5).doubleValue, g(6).doubleValue};
         if (a.hi <= a.lo) return [NSString stringWithFormat:@"%d: The highest value must be bigger than the lowest.", n]; if (a.step <= 0) return [NSString stringWithFormat:@"%d: The step must be bigger than 0.", n]; if (a.def < a.lo || a.def > a.hi) return [NSString stringWithFormat:@"%d: The normal value must be between %g and %g.", n, a.lo, a.hi];
-        for (auto &b : out) if ([b.key isEqual:a.key]) return [NSString stringWithFormat:@"%d: The name %@ is used twice.", n, a.key]; bool mine = false; for (auto &b : adj) mine |= [b.key isEqual:a.key]; if (!mine && [@[@"lut", @"look", @"lutOn", @"normal", @"gamma", @"gamut", @"profile", @"turn", @"view", @"grid", @"page", @"param", @"group", @"panelTall", @"panelWide", @"panelOff", @"small", @"curve", @"favLuts", @"lutPlan", @"lutFolders", @"lutRules", @"myLUT", @"myLook", @"rawFull", @"wide", @"followFrom60", @"sixty", @"noCable", @"recordFor60", @"follow", @"focusWay", @"seen", @"buffer", @"buffer60", @"bufferWait", @"remote", @"camOut", @"camWhole", @"cutWide", @"cutTall", @"turnTall", @"camUp", @"camSide", @"camCard", @"sound", @"meter", @"celsius", @"temp", @"iso", @"shutter", @"fstop", @"focus", @"stops", @"kelvin", @"tint", @"noise", @"glowSize", @"sat", @"shadows", @"sharp", @"contrast", @"highs", @"hue", @"glow", @"blacks", @"tab", @"wheel", @"strip", @"panel", @"name", @"folder", @"width", @"height"] containsObject:a.key]) return [NSString stringWithFormat:@"%d: The app already uses the name %@. Take another one.", n, a.key];
+        for (auto &b : out) if ([b.key isEqual:a.key]) return [NSString stringWithFormat:@"%d: The name %@ is used twice.", n, a.key]; bool mine = false; for (auto &b : adj) mine |= [b.key isEqual:a.key]; if (!mine && [@[@"lut", @"look", @"lutOn", @"normal", @"gamma", @"gamut", @"profile", @"turn", @"view", @"grid", @"page", @"param", @"group", @"panelTall", @"panelWide", @"panelOff", @"small", @"curve", @"favLuts", @"lutPlan", @"lutFolders", @"lutRules", @"myLUT", @"myLook", @"rawFull", @"wide", @"followFrom60", @"sixty", @"noCable", @"recordFor60", @"follow", @"focusWay", @"seen", @"buffer", @"buffer60", @"bufferWait", @"remote", @"air", @"airCard", @"camOut", @"camWhole", @"cutWide", @"cutTall", @"turnTall", @"camUp", @"camSide", @"camCard", @"sound", @"meter", @"celsius", @"temp", @"iso", @"shutter", @"fstop", @"focus", @"stops", @"kelvin", @"tint", @"noise", @"glowSize", @"sat", @"shadows", @"sharp", @"contrast", @"highs", @"hue", @"glow", @"blacks", @"tab", @"wheel", @"strip", @"panel", @"name", @"folder", @"width", @"height"] containsObject:a.key]) return [NSString stringWithFormat:@"%d: The app already uses the name %@. Take another one.", n, a.key];
         if (out.size() == 32) return [NSString stringWithFormat:@"%d: 32 sliders is the most.", n]; out.push_back(a);
     }
     return nil;
@@ -944,7 +949,7 @@ static NSString *const FAVS = @"Favorites";      // the first LUT folder
     NSDictionary *env = NSProcessInfo.processInfo.environment; Class S = NSClassFromString(@"SyphonMetalServer");
     syphon = [[S alloc] initWithName:env[@"RAWCAM_NAME"] ?: @"ZV-E10 RAW" device:dev options:nil];
     say(syphon ? "OBS feed ready" : "Syphon did not start");
-    if (!self.still) { [self findLUTs]; [self buildWindow]; [self remoteStart]; [self camStart]; }
+    if (!self.still) { [self findLUTs]; [self buildWindow]; [self remoteStart]; [self camStart]; [self airStart]; }
     activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical reason:@"live video"];
     pic = std::thread([self] { @autoreleasepool { [self pictureLoop]; } });
     NSArray *a = NSProcessInfo.processInfo.arguments; NSUInteger i = [a indexOfObject:@"--play"];
@@ -1008,7 +1013,7 @@ static bool isOff(const Knob &k, double v) { return k.none && v < k.step * .5; }
 static NSString *knobText(const Knob &k, double v) { return isOff(k, v) ? @"Off" : plain(k.fmt, (v - k.off) * k.scale); }
 static bool isNormal(const Knob &k, double v) { return fabs(v - k.def) < k.step * .5; }
 - (std::vector<int64_t>)options:(int)cam {
-    if (cam == FOCUS) return {32772, 1}; std::lock_guard<std::mutex> l(listMu); if (cam == FSTOP && !(newer && allowed[FSTOP].size() > 1)) return std::vector<int64_t>(std::begin(FSTOPS), std::end(FSTOPS)); return allowed[cam];
+    if (cam == FOCUS) return {32772, 1}; std::lock_guard<std::mutex> l(listMu); if (cam == FSTOP && !((newer || air.live) && allowed[FSTOP].size() > 1)) return std::vector<int64_t>(std::begin(FSTOPS), std::end(FSTOPS)); return allowed[cam];
 }
 - (const Knob &)knob:(NSString *)key { for (auto &k : KNOBS) if ([k.key isEqual:key]) return k; return KNOBS[0]; }
 - (int)camOf:(NSString *)key { return [key isEqual:@"iso"] ? ISO : [key isEqual:@"shutter"] ? SHUTTER : [key isEqual:@"fstop"] ? FSTOP : [key isEqual:@"focus"] ? FOCUS : -1; }
@@ -1073,8 +1078,8 @@ static bool isNormal(const Knob &k, double v) { return fabs(v - k.def) < k.step 
     photoBtn = [Tap look:T_ROUND icon:@"photo" title:@"Save a photo" act:^{ [me takePhoto:nil]; }]; panelBtn = [Tap look:T_ROUND icon:@"sliders" title:@"Hide or show the controls. In a small window: live picture or controls" act:^{ [me panelSwitch]; }];
     shape = [[Segments alloc] initWithTitles:@[@"9:16", @"16:9"]]; shape.back = rgb(0x141210, .55); shape.toolTip = @"Shape of the picture in this window. Each one keeps its own window size."; shape.index = [self tall] ? 0 : 1; shape.picked = ^(NSInteger i) { App *s = me; [s setTurn:i ? 0 : s->tallTurn.load()]; };
     followBtn = [Tap look:T_ROUND icon:@"follow" title:@"Follow me: the picture moves with you. The first time it stands still for about 2 seconds" act:^{ [me followSwitch]; }]; followBtn.on = following; screen.clicked = ^bool(double x, double y, bool twice) { App *s = me; if (!s || ![s focusAtX:x y:y turn:s->screen.turn reach:.035 twice:twice]) return false; [s drawFrames]; return !hasAreas(); }; screen.scrolled = ^(NSEvent *e) { [me fingers:e]; }; screen.pulled = ^bool(double dx, double dy, bool first) { App *s = me; static int from; if (!s || !s->visible) return false; if (first) from = s->page == 0 && [s->param isEqual:@"focus"] && [s zoneMoves] ? [s zonePlace] : 0; if (!from) return false; const int had = [s zonePlace]; [s zonePull:from dx:dx dy:dy turn:s->screen.turn]; if ([s zonePlace] != had) { tock(); [s drawFrames]; } return true; };      // the camera's own frame jumps there. A ring only where the camera does not tell its frame
-    remoteBtn = [Tap look:T_ROUND icon:@"devices" title:@"RawCam on your iPad and iPhone" act:^{ App *s = me; [s showRemote:!s->remoteCard || s->remoteCard.hidden]; }]; camBtn = [Tap look:T_ROUND icon:@"call" title:@"RawCam as a camera in FaceTime and other apps" act:^{ App *s = me; [s showCam:!s->camCard || s->camCard.hidden]; }]; for (Tap *t in @[eyeBtn, gridBtn, panelBtn, followBtn]) { t.glass = YES; [root addSubview:t]; } [root addSubview:shape];
-    dock = [[Dock alloc] initWithTaps:@[camBtn, remoteBtn, turnBtn, photoBtn, panelBtn] names:@[@"FaceTime", @"iPad, iPhone", @"Turn", @"Photo", @"Controls"] narrow:@[@"FaceTime", @"iPad", @"Turn", @"Photo", @"Controls"] dots:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, 2)]]; dock.moved = ^(double l, double o) { App *s = me; if (s) [s headUnder:l open:o]; }; [root addSubview:dock]; [dock device:dev queue:q]; dock.picture = frostB;
+    remoteBtn = [Tap look:T_ROUND icon:@"devices" title:@"RawCam on your iPad and iPhone" act:^{ App *s = me; [s showRemote:!s->remoteCard || s->remoteCard.hidden]; }]; camBtn = [Tap look:T_ROUND icon:@"call" title:@"RawCam as a camera in FaceTime and other apps" act:^{ App *s = me; [s showCam:!s->camCard || s->camCard.hidden]; }]; airBtn = [Tap look:T_ROUND icon:@"wifi" title:@"The camera over Wi-Fi, without the USB cable" act:^{ App *s = me; [s showAir:!s->airCard || s->airCard.hidden]; }]; for (Tap *t in @[eyeBtn, gridBtn, panelBtn, followBtn]) { t.glass = YES; [root addSubview:t]; } [root addSubview:shape];
+    dock = [[Dock alloc] initWithTaps:@[camBtn, remoteBtn, airBtn, turnBtn, photoBtn, panelBtn] names:@[@"FaceTime", @"iPad, iPhone", @"Wi-Fi", @"Turn", @"Photo", @"Controls"] narrow:@[@"FaceTime", @"iPad", @"Wi-Fi", @"Turn", @"Photo", @"Controls"] dots:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, 3)]]; dock.moved = ^(double l, double o) { App *s = me; if (s) [s headUnder:l open:o]; }; [root addSubview:dock]; [dock device:dev queue:q]; dock.picture = frostB;
     dock.map = ^GlassMap { App *s = me; GlassMap g = {}; if (!s) return g; NSView *d = s->dock; const NSRect r = [s->screen picRect]; auto uv = [&](double x, double y, double *u, double *v) { const NSPoint p = [s->screen convertPoint:NSMakePoint(x, y) fromView:d]; const double a = (p.x - r.origin.x) / r.size.width, b = 1 - (p.y - r.origin.y) / r.size.height; const int t = s->screen.turn; *u = t == 90 ? b : t == 180 ? 1 - a : t == 270 ? 1 - b : a; *v = t == 90 ? 1 - a : t == 180 ? 1 - b : t == 270 ? a : b; };
         double u0, v0, u1, v1, u2, v2; uv(0, 0, &u0, &v0); uv(1, 0, &u1, &v1); uv(0, 1, &u2, &v2); g.x[0] = u1 - u0; g.x[1] = u2 - u0; g.x[2] = u0; g.y[0] = v1 - v0; g.y[1] = v2 - v0; g.y[2] = v0; return g; }; gauge = [Gauge new]; gauge.tapped = ^{ App *s = me; if (!s) return; s->set[@"celsius"] = @(![s->set[@"celsius"] boolValue]); [s saveSoon]; [s drawGauge]; }; [root addSubview:gauge]; cancelBtn = [Tap look:T_PILL icon:@"untrack" title:@"Tracking Cancel" act:^{ App *s = me; if (!s) return; [s untrack]; [s drawFrames]; }]; cancelBtn.glass = YES; cancelBtn.hidden = YES; cancelBtn.identifier = @"cancelTracking"; [root addSubview:cancelBtn]; [screen addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect owner:self userInfo:nil]];
 
@@ -1285,8 +1290,8 @@ static NSArray<NSString *> *const GAMMAS = @[@"Normal", @"Cine1", @"Cine2", @"S-
     if (!panel || page < 0) return; const CGFloat W0 = root.bounds.size.width, H0 = root.bounds.size.height, pad = 24; shared = [self share:root.bounds.size]; const bool off = shared.way == ALONE, only = shared.way == ONLY; const CGFloat fw = only ? W0 : W0 - shared.pw;      // the room for the picture
     if (screen.hidden != only) { for (NSView *v in @[screen, shade, eyeBtn, gridBtn, followBtn, dock, shape]) v.hidden = only; } panelBtn.hidden = !only;      // only the controls: this one button goes back to the picture
     screen.frame = shade.frame = NSMakeRect(0, 0, fw, H0); panel.hidden = off; panelBtn.on = !off; grip.hidden = off && ![set[@"panelOff"] boolValue]; grip.frame = off ? NSMakeRect(fw - 14, H0 / 2 - 60, 14, 120) : NSMakeRect(fw - 7, 0, 14, H0);
-    [dock rightAt:fw - 14 top:getenv("RAWCAM_DOCKY") ? atof(getenv("RAWCAM_DOCKY")) : 12 room:fw - 14 - 80]; frostOn = true; [self placeRemote]; [self drawCam]; gridBtn.frame = NSMakeRect(fw - 16 - 40, H0 - 54, 40, 40); eyeBtn.frame = NSMakeRect(fw - 16 - 86, H0 - 54, 40, 40); followBtn.frame = NSMakeRect(fw - 16 - 132, H0 - 54, 40, 40); [shape setFrameOrigin:NSMakePoint(16, H0 - 52)];
-    [self placeHead]; [self placeGauge]; [self placeMeter]; if (only) { head.hidden = headSub.hidden = gauge.hidden = meter.hidden = grip.hidden = YES; panelBtn.frame = NSMakeRect(W0 - 42, 14 * shared.k + 1, 34, 34); } if (off) return;
+    [dock rightAt:fw - 14 top:getenv("RAWCAM_DOCKY") ? atof(getenv("RAWCAM_DOCKY")) : 12 room:fw - 14 - 80]; frostOn = true; [self placeRemote]; [self drawCam]; [self drawAir]; gridBtn.frame = NSMakeRect(fw - 16 - 40, H0 - 54, 40, 40); eyeBtn.frame = NSMakeRect(fw - 16 - 86, H0 - 54, 40, 40); followBtn.frame = NSMakeRect(fw - 16 - 132, H0 - 54, 40, 40); [shape setFrameOrigin:NSMakePoint(16, H0 - 52)];
+    [self airPlace]; [self placeHead]; [self placeGauge]; [self placeMeter]; if (only) { head.hidden = headSub.hidden = gauge.hidden = meter.hidden = grip.hidden = YES; panelBtn.frame = NSMakeRect(W0 - 42, 14 * shared.k + 1, 34, 34); } if (off) return;
     const CGFloat Wp = round(shared.pw / shared.k), Hp = round(H0 / shared.k); fit(panel, only ? 0 : fw, 0, Wp, Hp, shared.k); [CATransaction begin]; [CATransaction setDisableActions:YES]; glassy.frame = CGRectMake(0, 0, Wp, Hp); [CATransaction commit];
     [tabs setFrameOrigin:NSMakePoint(only ? floor(fmin((Wp - tabs.frame.size.width) / 2, (W0 - 48) / shared.k - tabs.frame.size.width)) : floor((Wp - tabs.frame.size.width) / 2), 16)]; pageName.frame = NSMakeRect(pad, 84, Wp - 2 * pad, 20); pageState.frame = NSMakeRect(pad, 104, Wp - 2 * pad, 32);
     // ring buttons in one row at the bottom
@@ -1311,7 +1316,7 @@ static NSArray<NSString *> *const GAMMAS = @[@"Normal", @"Cine1", @"Cine2", @"S-
 - (void)loadParam { wheel.asleep = false; camTimer = nil; [self sizes]; wheel.pos = [self posNow]; [self syncStrip]; [self dialOnOff]; [self arrange]; }
 - (void)dialOnOff { bool off = page != 0; if (wheel.hidden == off && minus.hidden == off) return; wheel.hidden = minus.hidden = plus.hidden = off; [self arrange]; if (!off) [wheel rollIn]; }      // auto focus needs no wheel
 - (void)sizes {      // the wheel takes the scale of the picked value
-    int cam = [self camOf:param]; if (cam == FOCUS) { NSMutableArray *a = [NSMutableArray new]; for (int i = 0; i <= 100; i++) [a addObject:[NSString stringWithFormat:@"%d", i]]; reel.items = a; strip.items = [self focusKinds]; [strip fit]; strip.dot = [self focusKind]; wheel.count = 4000; wheel.degPer = 4; focusAt = 2000; shownOptions.clear(); }
+    int cam = [self camOf:param]; if (cam == FOCUS) { NSMutableArray *a = [NSMutableArray new]; for (int i = 0; i <= (air.live ? 0 : 100); i++) [a addObject:[NSString stringWithFormat:@"%d", i]]; reel.items = a; strip.items = air.live ? @[@" "] : [self focusKinds]; [strip fit]; strip.dot = air.live ? -1 : [self focusKind]; wheel.count = 4000; wheel.degPer = 4; focusAt = 2000; shownOptions.clear(); }
     else if (cam >= 0) {
         std::vector<int64_t> o = [self options:cam]; shownOptions = o; NSMutableArray *a = [NSMutableArray new]; NSInteger dotAt = -1; for (size_t i = 0; i < o.size(); i++) { [a addObject:camText(cam, o[i])]; if ((cam == ISO && o[i] == 500) || (cam == SHUTTER && o[i] == (1 << 16 | 60))) dotAt = i; }
         reel.items = a; strip.dot = dotAt; wheel.count = o.size() ? o.size() - 1 : 0; wheel.degPer = 360.0 / 200 * 5;
@@ -1320,9 +1325,9 @@ static NSArray<NSString *> *const GAMMAS = @[@"Normal", @"Cine1", @"Cine2", @"S-
 }
 - (double)posNow {
     int cam = [self camOf:param]; if (cam == FOCUS) return 2000; if (cam >= 0) { int64_t v = [self camValue:cam]; for (size_t i = 0; i < shownOptions.size(); i++) if (shownOptions[i] == v) return i; return 0; }
-    const Knob &k = [self knob:param]; return ([set[param] doubleValue] - k.lo) / k.step;
+    const Knob &k = [self knob:param]; return ([self warmNow] - k.lo) / k.step;
 }
-- (void)syncStrip { int cam = [self camOf:param]; if (cam == FOCUS) { if (!strip.busy) strip.pos = [self focusKind]; strip.dot = [self focusKind]; reel.pos = fmax(0, camNow[FOCUSPOS].load()); } else reel.pos = wheel.pos; }
+- (void)syncStrip { int cam = [self camOf:param]; if (cam == FOCUS) { if (!strip.busy) strip.pos = [self focusKind]; strip.dot = air.live ? -1 : [self focusKind]; reel.pos = fmax(0, camNow[FOCUSPOS].load()); } else reel.pos = wheel.pos; }
 - (void)dialled:(double)p done:(bool)done {      // the wheel was turned
     int cam = [self camOf:param]; touched = now();
     if (cam == FOCUS) { double d = p - focusAt; if (![self manualFocus]) { if (fabs(p - 2000) > 1) [self focusTo:1]; } int st = (int)trunc(d); if (st) { focusMove += st; focusAt += st; } if (done) { focusAt = 2000; wheel.pos = 2000; } [self drawNumber]; return; }
@@ -1332,20 +1337,21 @@ static NSArray<NSString *> *const GAMMAS = @[@"Normal", @"Cine1", @"Cine2", @"S-
     touched = now();
     int cam = [self camOf:param]; if (cam == FOCUS) { if (done) [self focusTo:(int)lround(p)]; } else { wheel.pos = p; if (cam >= 0) [self camSoon]; else [self warmTo:p]; } [self drawNumber];
 }
-- (void)warmTo:(double)p { const Knob &k = [self knob:param]; set[param] = @(k.lo + p * k.step); [self applyKnobs]; [self saveSoon]; }
+- (void)warmTo:(double)p { const Knob &k = [self knob:param]; if (air.live) { air.kelvinWant = (int)lround(k.lo + round(p) * k.step); return; } set[param] = @(k.lo + p * k.step); [self applyKnobs]; [self saveSoon]; }
 - (void)step:(int)d { if ([self camOf:param] == FOCUS) { if (![self manualFocus]) return; focusMove += d; touched = now(); return; } [wheel glideTo:round(wheel.pos) + d tell:true]; }
 - (void)camSoon {       // sent once the wheel rests, like the thermostat (450 ms)
     [camTimer invalidate]; NSString *key = param; __weak App *me = self; camTimer = [NSTimer scheduledTimerWithTimeInterval:.45 repeats:NO block:^(NSTimer *t) {
-        App *s = me; if (!s) return; s->camTimer = nil; int cam = [s camOf:key]; long i = lround(s->wheel.pos); if (cam < 0 || camNow[cam] < 0 || i < 0 || i >= (long)s->shownOptions.size()) return; if (s->shownOptions[i] != camNow[cam]) camWant[cam] = s->shownOptions[i]; else camWant[cam] = -1; [s drawNumber]; }];
+        App *s = me; if (!s) return; s->camTimer = nil; if ([s airLocked]) return; int cam = [s camOf:key]; long i = lround(s->wheel.pos); if (cam < 0 || camNow[cam] < 0 || i < 0 || i >= (long)s->shownOptions.size()) return; if (s->shownOptions[i] != camNow[cam]) camWant[cam] = s->shownOptions[i]; else camWant[cam] = -1; [s drawNumber]; }];
 }
 - (RGB)colourNow {
     int cam = [self camOf:param]; double n = fmax(1, wheel.count), t = wheel.pos / n;
-    if (cam < 0) { double v = ([set[param] doubleValue] - 5200) / 3000; RGB mid = {238, 232, 226}; return v < 0 ? mixc(mid, {45, 130, 255}, -v * 1.35) : mixc(mid, {255, 140, 35}, v * 1.1); }      // the colour the picture moves to
+    if (cam < 0) { double v = ([self warmNow] - 5200) / 3000; RGB mid = {238, 232, 226}; return v < 0 ? mixc(mid, {45, 130, 255}, -v * 1.35) : mixc(mid, {255, 140, 35}, v * 1.1); }      // the colour the picture moves to
     return cam == FOCUS ? okieScale(.4) : cam == ISO ? okieScale(t) : okieScale(.62 * (1 - t));      // more light = warmer; red is kept for noise
 }
 - (NSString *)wordsNow {
+    if (NSString *w = [self airWord]) return w;
     int cam = [self camOf:param]; long i = lround(wheel.pos); if (cam == FOCUS && camNow[FOCUS] >= 0) return [self focusWords:NO];
-    if (cam < 0) { const Knob &k = [self knob:param]; double v = [set[param] doubleValue]; return isNormal(k, v) ? @"Normal" : v < k.def ? @"Cooler" : @"Warmer"; }
+    if (cam < 0) { const Knob &k = [self knob:param]; double v = [self warmNow]; return isNormal(k, v) ? @"Normal" : v < k.def ? @"Cooler" : @"Warmer"; }
     if (camNow[cam] < 0) return @"Waiting for the camera"; if (i < 0 || i >= (long)shownOptions.size()) return @""; int64_t v = shownOptions[i], b = v & 0xFFFF;
     if (cam == ISO) return v >= 0xFFFFFF ? @"Camera decides" : v <= 800 ? @"Clean" : v <= 2500 ? @"Some grain" : @"Very grainy";
     if (cam == SHUTTER) return b < 30 ? @"Too slow, picture lags" : b < 60 ? @"Bright, soft movement" : b <= 60 ? @"Most light for live" : b <= 200 ? @"Sharp movement" : @"Very sharp, darker";
@@ -1355,11 +1361,11 @@ static NSArray<NSString *> *const GAMMAS = @[@"Normal", @"Cine1", @"Cine2", @"S-
     if (page) return;
     int cam = [self camOf:param]; RGB c = [self colourNow]; c = mixc(c, {150, 142, 136}, .38); long i = lround(wheel.pos), ir = lround(wheel.pos * rollK);
     NSString *title = cam < 0 ? @"Warmth" : cam == ISO ? @"ISO" : cam == SHUTTER ? @"Shutter" : cam == FSTOP ? @"F-stop" : @"Focus"; int64_t v = cam == FOCUS ? [self camValue:FOCUS] : i >= 0 && i < (long)shownOptions.size() ? shownOptions[i] : -1;
-    NSString *big = cam < 0 ? [NSString stringWithFormat:@"%.0f", round([set[param] doubleValue] * rollK / 100) * 100] : cam == FOCUS && [self manualFocus] && camNow[FOCUSPOS] >= 0 ? [NSString stringWithFormat:@"%lld", camNow[FOCUSPOS].load()] : camText(cam, cam != FOCUS && rollK < 1 && ir < (long)shownOptions.size() ? shownOptions[ir] : v); wheel.asleep = cam >= 0 && camNow[cam] < 0; const bool none = [big isEqual:@"–"]; if (none) big = @"Off";
+    NSString *big = cam < 0 ? [NSString stringWithFormat:@"%.0f", round([self warmNow] * rollK / 100) * 100] : cam == FOCUS && [self manualFocus] && camNow[FOCUSPOS] >= 0 ? [NSString stringWithFormat:@"%lld", camNow[FOCUSPOS].load()] : camText(cam, cam != FOCUS && rollK < 1 && ir < (long)shownOptions.size() ? shownOptions[ir] : v); wheel.asleep = (cam >= 0 && camNow[cam] < 0) || [self airLocked]; const bool none = [big isEqual:@"–"]; if (none) big = @"Off";
     
     // big, but never into the wheel: the size only changes when the number gets longer or shorter
     NSString *wide = [big stringByReplacingOccurrencesOfString:@"[0-9]" withString:@"0" options:NSRegularExpressionSearch range:NSMakeRange(0, big.length)]; CGFloat w100 = [wide sizeWithAttributes:@{NSFontAttributeName: sora(800, 100), NSKernAttributeName: @(-3)}].width, size = floor(fmin(big.length > 2 ? numMax * .76 : numMax, numWide / fmax(1, w100) * 100));
-const bool af = cam == FOCUS && ![self manualFocus]; reel.middle = none ? @"Off" : af ? [self focusWord] : nil; reel.dim = none || af ? .6 : 0; if (cam == FOCUS) wheel.asleep = af; const bool menu = [self areasShown]; areas.hidden = !menu; reel.hidden = menu; if (menu) { areas.items = [self areaCodes]; areas.on = [self areaNow]; areas.hint = [self focusWords:NO]; } minus.alphaValue = plus.alphaValue = menu ? 0 : none || af ? .35 : 1; reel.tint = c.ns();
+const bool af = cam == FOCUS && ![self manualFocus]; reel.middle = none ? cam == FOCUS && air.live ? @"Cable" : @"Off" : af ? [self focusWord] : nil; reel.dim = none || af ? .6 : 0; if (cam == FOCUS) wheel.asleep = af; const bool menu = [self areasShown]; areas.hidden = !menu; reel.hidden = menu; if (menu) { areas.items = [self areaCodes]; areas.on = [self areaNow]; areas.hint = [self focusWords:NO]; } minus.alphaValue = plus.alphaValue = menu ? 0 : none || af ? .35 : 1; reel.tint = c.ns();
     [self set:eyebrow text:title.uppercaseString font:manrope(700, 15) color:white(.45) kern:1]; [self set:state text:[self wordsNow] font:manrope(600, 15) color:white(.45) kern:0]; [self set:number text:big font:sora(800, size) color:wheel.asleep ? white(.3) : rgb(0xF6F5F7) kern:-size * .03];
     [reel placeNotes]; [wheel tint:c gain:1]; accent = c.ns(); [self pageTitle]; [self drawModes];
 }
@@ -1586,7 +1592,7 @@ const bool af = cam == FOCUS && ![self manualFocus]; reel.middle = none ? @"Off"
 }
 - (NSString *)saveLookAs:(NSString *)n {      // the name it got, nil = this name does not work
     n = [[[[n componentsSeparatedByCharactersInSet:NSCharacterSet.controlCharacterSet] componentsJoinedByString:@" "] stringByReplacingOccurrencesOfString:@"/" withString:@"-"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]; if (!n.length || [n hasPrefix:@"."]) return nil;
-    NSMutableDictionary *d = [set mutableCopy]; for (NSString *k in @[@"view", @"turn", @"grid", @"page", @"param", @"group", @"panelTall", @"panelWide", @"panelOff", @"small", @"favLuts", @"lutPlan", @"lutFolders", @"lutRules", @"myLUT", @"myLook", @"rawFull", @"wide", @"followFrom60", @"sixty", @"noCable", @"recordFor60", @"follow", @"focusWay", @"buffer", @"buffer60", @"bufferWait", @"celsius", @"remote", @"camOut", @"camWhole", @"cutWide", @"cutTall", @"turnTall", @"camUp", @"camSide", @"sound", @"meter"]) [d removeObjectForKey:k]; for (auto &a : adj) [d removeObjectForKey:a.key];
+    NSMutableDictionary *d = [set mutableCopy]; for (NSString *k in @[@"view", @"turn", @"grid", @"page", @"param", @"group", @"panelTall", @"panelWide", @"panelOff", @"small", @"favLuts", @"lutPlan", @"lutFolders", @"lutRules", @"myLUT", @"myLook", @"rawFull", @"wide", @"followFrom60", @"sixty", @"noCable", @"recordFor60", @"follow", @"focusWay", @"buffer", @"buffer60", @"bufferWait", @"celsius", @"remote", @"air", @"camOut", @"camWhole", @"cutWide", @"cutTall", @"turnTall", @"camUp", @"camSide", @"sound", @"meter"]) [d removeObjectForKey:k]; for (auto &a : adj) [d removeObjectForKey:a.key];
     bool ok = [[NSJSONSerialization dataWithJSONObject:d options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:nil] writeToFile:[self lookFile:n] atomically:YES]; looksNew = true; if (page == 3) [self fillLooks]; return ok ? n : nil;
 }
 - (void)loadLook:(NSString *)p {
@@ -1670,6 +1676,7 @@ static double arrowAt = -9;
     for (int k = 0; k < 4; k++) if (NSNumber *v = num(names[k])) if (camNow[k] >= 0) camWant[k] = k == SHUTTER ? (1 << 16 | v.longLongValue) : k == ISO && !v.longLongValue ? 0xFFFFFF : v.longLongValue;
     if (NSNumber *v = num(@"noCable")) [self freeKind:v.boolValue]; if (NSNumber *v = num(@"remote")) [self remoteWay:MIN(2, MAX(0, v.intValue))]; if (NSNumber *v = num(@"remoteCard")) [self showRemote:v.boolValue];
     if (NSNumber *v = num(@"meter")) [self meterTo:MIN(2, MAX(0, v.intValue))]; if ([self testing] && [c[@"levels"] isKindOfClass:NSArray.class]) for (int k = 0; k < 2; k++) { ears.tops[k] = [c[@"levels"][k] floatValue]; ears.heard = now() + 3; }      // for pictures of the meter
+    if (NSNumber *v = num(@"air")) { set[@"air"] = @(v.boolValue); [self saveSoon]; air.change(v.boolValue); } if (NSNumber *v = num(@"airCard")) [self showAir:v.boolValue]; if (getenv("RAWCAM_TEST")) { if (num(@"airMenu")) air.pressMenu(); if ([c[@"airTap"] isKindOfClass:NSString.class]) { NSArray<NSString *> *q = [c[@"airTap"] componentsSeparatedByString:@","]; air.finger(q[0].intValue, q[1].intValue, true); air.finger(q[0].intValue, q[1].intValue, false); } if (num(@"airForget")) air.forget(); if (num(@"warm")) [self warmTo:(num(@"warm").doubleValue - 2500) / 100]; }
     if (NSNumber *v = num(@"camOut")) [self camSet:@"camOut" to:MIN(2, MAX(0, v.intValue))]; for (NSString *k in @[@"cutWide", @"cutTall", @"camUp", @"camSide"]) if (NSNumber *v = num(k)) [self camSet:k to:MIN([k hasPrefix:@"cut"] ? 1 : 100, MAX(0, v.intValue))]; if ([c[@"sound"] isKindOfClass:NSString.class]) { [self soundTo:c[@"sound"]]; [self saveSoon]; } if (NSNumber *v = num(@"camCard")) [self showCam:v.boolValue]; if ([c[@"camShot"] isKindOfClass:NSString.class]) camShot = c[@"camShot"];
     if (NSNumber *v = num(@"recordFor60")) { recordOk = v.boolValue; set[@"recordFor60"] = @(v.boolValue); [self saveSoon]; }      // only by script: 60 with a recording, for the time without an HDMI cable
     if (NSNumber *v = num(@"rawFull")) [self rawKind:v.boolValue ? FULLRAW : PACKED]; if (NSNumber *v = num(@"wide")) [self rawKind:v.boolValue ? WIDE : PACKED]; if (NSNumber *v = num(@"sixty")) [self rawKind:v.boolValue ? FAST : PACKED]; if (NSNumber *v = num(@"follow")) [self follow:v.boolValue]; if (NSNumber *v = num(@"focusWay")) { set[@"focusWay"] = @(MIN(2, MAX(0, v.intValue))); focusWay = [set[@"focusWay"] intValue]; [self saveSoon]; } if (NSNumber *v = num(@"buffer")) [self latency:v.intValue]; if (NSNumber *v = num(@"celsius")) { set[@"celsius"] = @(v.boolValue); [self saveSoon]; [self drawGauge]; } if (getenv("RAWCAM_TEST")) if (NSNumber *v = num(@"temp")) { bodyC10 = v.intValue; cellC10 = v.intValue - 80; } if (num(@"reload")) [self reload:nil]; if (num(@"realign")) wantRealign = true; if (num(@"dump")) wantDump = true; if (num(@"record")) [self recordRaw:nil]; if (num(@"photo")) [self takePhoto:nil];
@@ -1765,15 +1772,16 @@ static CGPoint fakeAt; static double fakeT;
     { NSString *n = [set[@"lutOn"] boolValue] && [set[@"lut"] isKindOfClass:NSString.class] && [set[@"lut"] length] ? [self lutTitle:set[@"lut"]] : @""; NSData *d = [n dataUsingEncoding:NSASCIIStringEncoding allowLossyConversion:YES]; linkName(std::string((const char *)d.bytes, d.length)); }      // the wheel on the camera shows it
     lastSeqShown = sq; lastShown = shown; lastT = t; bool live = st == "live"; int old = oldBy.load() + (int)queued.load(); worstMs = fmax(worstMs * 0.98, lagMs);
     if (win) {
+        const bool wifi = !live && air.live; if (wifi) [self airFollow]; [self drawAir];
         bool late = old > 1, slow = out < (is60(kindNow) ? 54 : 27);
-        NSString *why = !live ? [[@(st.c_str()) substringToIndex:MIN(1, st.size())].uppercaseString stringByAppendingString:st.size() ? @(st.c_str() + 1) : @""] : late ? [NSString stringWithFormat:@"%d pictures late", old] : slow ? [NSString stringWithFormat:@"Slow, %.0f fps", out] : nil; if ([why hasPrefix:@"Waiting for the camera"]) why = @"Camera is off";
-        NSString *now_ = why ?: syphon.hasClients ? @"Live in OBS" : @"Live, OBS is off"; int64_t bat = camNow[BATTERY]; if (![now_ isEqual:liveText]) { liveText = now_; liveBad = why != nil; [self pageTitle]; }
+        NSString *why = wifi ? nil : !live ? [[@(st.c_str()) substringToIndex:MIN(1, st.size())].uppercaseString stringByAppendingString:st.size() ? @(st.c_str() + 1) : @""] : late ? [NSString stringWithFormat:@"%d pictures late", old] : slow ? [NSString stringWithFormat:@"Slow, %.0f fps", out] : nil; if ([why hasPrefix:@"Waiting for the camera"]) why = @"Camera is off";
+        NSString *now_ = why ?: wifi ? air.recording ? @"Over Wi-Fi, recording" : @"Over Wi-Fi" : syphon.hasClients ? @"Live in OBS" : @"Live, OBS is off"; int64_t bat = camNow[BATTERY]; if (![now_ isEqual:liveText]) { liveText = now_; liveBad = why != nil; [self pageTitle]; }
         NSString *line = camNow[ISO] < 0 ? now_ : [NSString stringWithFormat:@"%@ISO %@ · %@ · f/%@ · Battery %lld%%", why ? [why stringByAppendingString:@" · "] : @"", camText(ISO, camNow[ISO]), camText(SHUTTER, camNow[SHUTTER]), camText(FSTOP, camNow[FSTOP]), bat]; if (![headSub.stringValue isEqual:line]) { headSub.stringValue = line; [self placeHead]; } [self drawGauge]; headSub.textColor = why || (bat >= 0 && bat < 20) ? rgb(0xFFB46A) : white(.8);
         if (page == 1 && ppShown != ppThere) { [self showPage:1 param:nil]; } ppShown = ppThere; if (page == 1 && group == 4) { [self followProfile]; [self pageTitle]; [self drawModes]; }
         int cam = [self camOf:param];
         if (page == 0 && cam >= 0) {      // follow the dials on the camera
             if (cam != FOCUS && [self options:cam] != shownOptions) [self loadParam]; bool idle = !wheel.busy && !strip.busy && !camTimer && now() - touched > 1.5;
-            if (cam == FOCUS) { [self dialOnOff]; const int k = [self focusKind]; strip.dot = k; if (!strip.busy && fabs(strip.pos - k) > .01) [strip glideTo:k tell:false]; const double at = fmax(0, camNow[FOCUSPOS].load()); if (!reel.busy && fabs(reel.pos - at) > .01) [reel glideTo:at tell:false]; } else if (idle && fabs(wheel.pos - [self posNow]) > .01) { wheel.pos = [self posNow]; [self syncStrip]; } [self drawNumber];      // in Focus the numbers go where the lens is
+            if (cam == FOCUS) { [self dialOnOff]; const int k = [self focusKind]; strip.dot = air.live ? -1 : k; if (!strip.busy && fabs(strip.pos - k) > .01) [strip glideTo:k tell:false]; const double at = fmax(0, camNow[FOCUSPOS].load()); if (!reel.busy && fabs(reel.pos - at) > .01) [reel glideTo:at tell:false]; } else if (idle && fabs(wheel.pos - [self posNow]) > .01) { wheel.pos = [self posNow]; [self syncStrip]; } [self drawNumber];      // in Focus the numbers go where the lens is
         }
         if (page == 4) [self drawModes];
         if (page == 4) {
@@ -1794,6 +1802,7 @@ static CGPoint fakeAt; static double fakeT;
 }
 #include "remote_app.h"
 #include "camout_app.h"
+#include "air_app.h"
 @end
 
 int main(int argc, char **argv) {
