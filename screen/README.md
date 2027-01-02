@@ -57,8 +57,8 @@ SYSTEM, **Wi-Fi remote**. The camera goes into your Wi-Fi, or makes its own for 
 
 * **RAW at 60 together with the new screen:** 91,298 pictures in one piece, 0 lost.
 * **The wheel got about three times faster.** With RAW at 60 running, a fast turn moved one step every 127 ms. Now it is one step every 35 to 43 ms.
-* **Inside the profiles:** I read all ten. In PP5 I changed 11 of the 23 values and put them back. Each one took less than half a second. The other 12 were changed only on the pretend camera.
-* **A few names in there are not proven yet.** I know Sony's numbers, but for some of them not which word belongs to which number: BT.2020 and 709, the four kinds of HLG, Cine3 and Cine4, Wide and Narrow, High and Low. If the picture does not fit the word, look at Sony's own page.
+* **Inside the profiles:** I read all ten. In PP5 I changed 15 values and put them back. Each one took less than half a second. Five of the six color depths and the five fine detail values were changed only on the pretend camera.
+* **The names fit the picture.** Sony counts with numbers, so I had to find out which word belongs to which number. I went through gamma, color mode, black gamma, color phase and detail on the real camera and compared the pictures with what Sony writes about each one. Not proven: High and Low for the sensitivity of the automatic knee.
 * **The camera restarts itself after off and on with the USB cable in.** In that case it woke up only halfway: black screen, no picture. I don't know why yet. The plugin notices it after 12 seconds and restarts the camera. It took about 33 seconds until it was back, and no battery had to come out. Tested one time.
 * After the camera's own sleep the new screen comes back by itself. Tested one time.
 * The body got up to 47 °C in my tests, with RAW at 60 most of a morning.
