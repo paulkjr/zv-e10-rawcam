@@ -3,7 +3,7 @@
 {
 const $ = id => document.getElementById(id), W = 640, H = 480;
 const KEY = { menu: 0x150100F0, fn: 0x15010100, play: 0x150100D0, del: 0x150100E0, c1: 0x150102A0, shutter: 0x15010020, wide: [0x15010210, 0x15010214], tele: [0x15010200, 0x15010204], ring: [0x15010050, 0x15010070, 0x15010060, 0x15010080] };
-const GET = { home: 0, menu: 1, mode: 2, profile: 3, look: 5, strength: 6, away: 7, wheel: 8, drawer: 9, recording: 10, movie: 12, bright: 14, view: 15, kelvin: 4, raw: 11, goal: 18, menuPress: 19, signs: 22, remote: 23, iso: 30, shutter: 31, f: 32, ev: 33 };
+const GET = { home: 0, menu: 1, mode: 2, profile: 3, look: 5, strength: 6, away: 7, wheel: 8, drawer: 9, recording: 10, movie: 12, bright: 14, view: 15, kelvin: 4, raw: 11, goal: 18, menuPress: 19, fnPress: 24, fnPage: 25, gamma: 40, black: 41, colors: 49, saturation: 50, phase: 51, signs: 22, remote: 23, iso: 30, shutter: 31, f: 32, ev: 33 };
 const SET = { ready: 0, recording: 10, raw: 11, movie: 12, sound: 20, body: 21, battery: 22, cameraMenu: 23, playback: 24, iso: 30, shutter: 31, f: 32, ev: 33, goal: 40 };
 const glass = $("glass"), ui = $("ui").getContext("2d"), sony = $("sony"), sc = sony.getContext("2d"), image = ui.createImageData(W, H), out = new Uint32Array(image.data.buffer);
 let cam = null, screen = null, seen = -1, on = true, page = "", pick = "", focus = null, last = 0, dirty = true, sonyOnly = false;
@@ -36,10 +36,12 @@ function turnSony(top, way) {           // the camera got the turn, not our scre
 const LOOK = [[], [["sepia", .35], ["saturate", 1.2]], [["hue-rotate", 12, "deg"], ["saturate", .9], ["brightness", 1.05]], [["contrast", 1.18], ["saturate", .82], ["sepia", .16]], [["hue-rotate", -14, "deg"], ["saturate", 1.25]], [["contrast", .78], ["brightness", 1.15], ["saturate", .75]], [["grayscale", 1], ["contrast", 1.12]], [["brightness", .72], ["contrast", 1.25], ["saturate", 1.15]]];
 let shown = "", warm = "";
 function paintLook() {
-  const g = n => cam.demo_get(n), s = g(GET.strength) / 10, zero = { sepia: 0, grayscale: 0, "hue-rotate": 0 }, flat = g(GET.profile) >= 7 && !g(GET.view), m = g(GET.mode), iso = g(GET.iso);
+  const g = n => cam.demo_get(n), s = g(GET.strength) / 10, zero = { sepia: 0, grayscale: 0, "hue-rotate": 0 }, pp = g(GET.profile), flat = pp && [8, 9].includes(g(GET.gamma)) && !g(GET.view), m = g(GET.mode), iso = g(GET.iso);
   // M with a fixed ISO: the picture gets lighter and darker with every value. Else the camera keeps it even, only the exposure value counts
   const stops = m === 4 && iso ? (iso - 8 - (g(GET.shutter) - 15) - g(GET.f)) / 3 : (g(GET.ev) - 6) / 3, b = (g(GET.bright) - 2) * .14 + Math.max(.12, Math.min(3.2, 2 ** (stops * .5))) - 1;
-  const f = (flat ? "contrast(.88) saturate(.86) brightness(1.05) " : "") + ((!g(GET.profile) && LOOK[g(GET.look)]) || []).map(([n, v, unit]) => { const o = zero[n] ?? 1; return `${n}(${(o + (v - o) * s).toFixed(3)}${unit || ""})`; }).join(" ") + (b ? ` brightness(${(1 + b).toFixed(2)})` : "");
+  // the values inside a picture profile, only roughly
+  const deep = !pp ? "" : [[g(GET.saturation) - 32, v => `saturate(${(1 + v / 40).toFixed(2)})`], [g(GET.phase) - 7, v => `hue-rotate(${v * 3}deg)`], [g(GET.black) - 15, v => `brightness(${(1 + v / 90).toFixed(2)})`], [g(GET.colors) === 5, () => "grayscale(1)"]].filter(x => x[0]).map(([v, t]) => t(v) + " ").join("");
+  const f = (flat ? "contrast(.88) saturate(.86) brightness(1.05) " : "") + deep + ((!g(GET.profile) && LOOK[g(GET.look)]) || []).map(([n, v, unit]) => { const o = zero[n] ?? 1; return `${n}(${(o + (v - o) * s).toFixed(3)}${unit || ""})`; }).join(" ") + (b ? ` brightness(${(1 + b).toFixed(2)})` : "");
   if (f !== shown) { shown = f; $("view").style.filter = f || "none"; }
   // color temperature: a higher number makes the picture warmer, a lower one colder, like on every camera. 5200 K = as it is
   const w = Math.max(-1, Math.min(1, Math.log2(g(GET.kelvin) / 5200) / .95)), c = v => Math.round(255 * (1 - v)), tint = w > 0 ? `rgb(255,${c(w * .13)},${c(w * .45)})` : `rgb(${c(-w * .45)},${c(-w * .16)},255)`;
@@ -114,19 +116,19 @@ flip($("music"), v => cam.demo_set(SET.sound, v)); flip($("mac"), v => cam.demo_
 
 /* ---- one line that says what works right now */
 let said = ""; function say() {
-  const g = n => cam.demo_get(n), t = !on ? "The camera is off. Press the ON button." : page ? "This page is Sony's, so it is empty here. The same button goes back." : pick ? "Sony's own value. Turn the ring, OK closes it." : g(GET.menu) ? "Tap, swipe, or use the ring: arrows move, OK opens. MENU closes it." : g(GET.wheel) ? "Turn the ring or roll the numbers with a finger. Left and right change the value." : g(16) & 128 ? "Only the picture. DISP brings the info back." : g(21) === 1 ? "Guide lines. DISP again: the level." : g(21) === 2 ? "The level: green = straight. DISP again: only the picture." : sonyOnly ? (g(GET.away) ? "Sony's screen for a moment. The new one comes back by itself." : "Now only Sony's screen. C1 brings the new one back.") : g(18) ? "Scroll or tap 5200K, 1/125, F1.4, ISO, M or PP8: the wheel. DISP: guide lines, level, nothing. MENU: our menu." : g(GET.raw) ? "The values come from RawCam on the Mac. Scroll or tap one: the wheel. DISP: guide lines, only the picture. MENU: our menu." : "The values come from the camera itself. Turn the ring, or scroll or tap one: the wheel. DISP: guide lines, only the picture. MENU: our menu.";
+  const g = n => cam.demo_get(n), t = !on ? "The camera is off. Press the ON button." : page ? "This page is Sony's, so it is empty here. The same button goes back." : pick ? "Sony's own value. Turn the ring, OK closes it." : g(GET.fnPage) ? "Turn the ring to go through the settings. OK opens one, the ring changes it, OK is done. On PROFILE: left or right goes inside it." : g(GET.menu) ? "Tap, swipe, or use the ring: arrows move, OK opens. MENU closes it." : g(GET.wheel) ? "Turn the ring or roll the numbers with a finger. Left and right change the value." : g(16) & 128 ? "Only the picture. DISP brings the info back." : g(21) === 1 ? "Guide lines. DISP again: the level." : g(21) === 2 ? "The level: green = straight. DISP again: only the picture." : sonyOnly ? (g(GET.away) ? "Sony's screen for a moment. The new one comes back by itself." : "Now only Sony's screen. C1 brings the new one back.") : g(18) ? "Scroll or tap 5200K, 1/125, F1.4, ISO, M or PP8: the wheel. DISP: guide lines, level, nothing. MENU: our menu." : g(GET.raw) ? "The values come from RawCam on the Mac. Scroll or tap one: the wheel. DISP: guide lines, only the picture. MENU: our menu." : "The values come from the camera itself. Turn the ring, or scroll or tap one: the wheel. DISP: guide lines, only the picture. MENU: our menu.";
   if (t !== said) { said = t; $("say").textContent = t; }
 }
 
 /* ---- the loop */
 const PIX = new Uint32Array(65536); for (let i = 0; i < 65536; i++) PIX[i] = (((i & 15) * 17) << 24 | ((i >> 4 & 15) * 17) << 16 | ((i >> 8 & 15) * 17) << 8 | (i >> 12) * 17) >>> 0;
-let slow = 0, was = "", menuSeen = 0;
+let slow = 0, was = "", menuSeen = 0, fnSeen = 0;
 function loop(t) {
   requestAnimationFrame(loop); const ms = Math.min(100, t - last); last = t; if (!on) { say(); return; }
   cam.demo_step(Math.round(ms));
   const c = cam.demo_commits(); if (c !== seen) { seen = c; if (screen.buffer !== cam.memory.buffer) screen = new Uint16Array(cam.memory.buffer, cam.demo_screen(), W * H); for (let i = 0; i < W * H; i++) out[i] = PIX[screen[i]]; ui.putImageData(image, 0, 0); }
   if (t - slow > 100) {
-    slow = t; const mp = cam.demo_get(GET.menuPress); if (mp !== menuSeen) { menuSeen = mp; if (page !== "menu") { page = ""; own("menu", 1); } }
+    slow = t; const mp = cam.demo_get(GET.menuPress); if (mp !== menuSeen) { menuSeen = mp; if (page !== "menu") { page = ""; own("menu", 1); } } const fp = cam.demo_get(GET.fnPress); if (fp !== fnSeen) { fnSeen = fp; if (page !== "fn") { page = ""; own("fn", 1); } }
     paintLook(); const away = cam.demo_get(GET.away), so = !page && !pick && !cam.demo_get(GET.menu) && !cam.demo_get(GET.home); if (so !== sonyOnly) { sonyOnly = so; dirty = true; }
     if (pick && !away) { pick = ""; dirty = true; } if (focus) { dirty = true; if (t - focus.t > 1600) focus = null; }
     const st = [cam.demo_get(GET.mode), cam.demo_get(GET.iso), cam.demo_get(GET.shutter), cam.demo_get(GET.f), cam.demo_get(GET.ev), cam.demo_get(GET.signs), glass.clientWidth, devicePixelRatio].join(); if (st !== was) { was = st; dirty = true; } say();
@@ -138,7 +140,7 @@ function loop(t) {
 /* ---- start */
 async function start() {
   const r = await fetch("camera.wasm"); if (!r.ok) throw Error("file " + r.status);
-  const all = 2177930, parts = []; let n = 0; if (r.body) { const rd = r.body.getReader(); for (;;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); n += value.length; $("bar").value = Math.min(1, n / all); } } else parts.push(new Uint8Array(await r.arrayBuffer()));
+  const all = 2222360, parts = []; let n = 0; if (r.body) { const rd = r.body.getReader(); for (;;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); n += value.length; $("bar").value = Math.min(1, n / all); } } else parts.push(new Uint8Array(await r.arrayBuffer()));
   const bytes = new Uint8Array(await new Blob(parts).arrayBuffer()), m = await WebAssembly.compile(bytes), dec = new TextDecoder(), env = {}; let mem;
   for (const { name } of WebAssembly.Module.imports(m)) env[name] = name === "js_log" ? (p, l) => { if (window.camlog) console.log(dec.decode(new Uint8Array(mem.buffer, p, l))); } : name === "missing" ? () => {} : name.startsWith("fmod") ? (a, b) => a % b : Math[name] || Math[name.replace(/f$/, "")];
   const x = (await WebAssembly.instantiate(m, { env })).exports; mem = x.memory; x.demo_boot(); cam = x; screen = new Uint16Array(mem.buffer, x.demo_screen(), W * H);

@@ -3,7 +3,7 @@
 # Result: screen/out/libzve10plugin.so. This script does not touch the camera.
 set -e
 D="${0:A:h}"; O="$D/out"; Q="$D/source"; W=/home/runner/work/ZVE10-Plugin/ZVE10-Plugin
-SHA=857caf5662d3517bc5d70270a5fec9909e3db588ebb33c1610f585cf0a5071e7      # the file that passed the tests on my computer
+SHA=ca50eea0168130f757b4574807f24f70388992f1c6bbb1abdb6682d53f4365cd      # the file that passed the tests on my computer
 command -v docker >/dev/null || { echo "Needs Docker:  https://orbstack.dev  or  https://www.docker.com"; exit 1; }
 if [ ! -d "$Q" ]; then
   git clone --depth 1 --branch v1.1.4 https://github.com/nolan2628/ZVE10-Plugin.git "$Q"

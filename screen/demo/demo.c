@@ -11,6 +11,8 @@
 #include "src/zvp_exposure_sony.h"
 #include "src/zvp_pc_remote.h"
 #include "src/zvp_sony_layers.h"
+#include "src/zvp_sony_set.h"
+#include "src/ui/home_fn.h"
 #include <stdarg.h>
 #include <stdio.h>
 #define OUT __attribute__((used, noinline))
@@ -91,10 +93,24 @@ bool host_focus_set(uint32_t k, int v) { if (k != ZVP_FOCUS_ZONE || v < 1 || v >
 static int set_read(zvp_set_id_t id) { return !cam_ready ? -1 : id == ZVP_S_WB ? cam_wb.mode - 1 : cam_set[id]; }
 static bool set_put(zvp_set_id_t id, int i) { if (id == ZVP_S_WB) cam_wb.mode = i + 1; else cam_set[id] = (uint8_t)i; return true; }
 static bool menu_key(bool down) { menu_presses += down; return true; }          /* the page looks at this number and opens Sony's menu */
-static const zvp_set_ops_t WORKS = {set_read, set_put, menu_key}, TODAY = {NULL, NULL, menu_key};
+static int fn_presses; static bool fn_key(bool down) { fn_presses += down; return true; }          /* the same for Sony's own Fn page */
+static const zvp_set_ops_t WORKS = {.read = set_read, .put = set_put, .menu_key = menu_key, .fn_key = fn_key};
+int host_press(uint32_t k) { bool down = (k & 3u) == 2u; if ((k & ~3u) == ZVP_KEY_FN) (void)fn_key(down); else (void)menu_key(down); return 0; }          /* without "planned settings" the plugin's own code does all of it, like on the camera */
+/* the same settings by the numbers of Sony's menu, for the Fn screen (zvp_sony_set.c) */
+static const struct { short item, id; signed char v[16]; } LINE[] = {{40, ZVP_S_WB, {0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 90, 91, 92, -1}}, {38, ZVP_S_METER, {2, 1, 6, 7, 8, 9, -1}}, {41, ZVP_S_DRO, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, -1}},
+    {18, ZVP_S_FOCUS_MODE, {0, 1, 2, 4, 6, -1}}, {289, ZVP_S_FOCUS_AREA, {0, 7, 1, 3, 4, 5, 6, -1}}, {571, ZVP_S_FACE, {1, 0, -1}}, {60, ZVP_S_STEADY_MOVIE, {2, 3, 4, -1}}, {42, ZVP_S_STYLE, {0, 1, -1}}};
+/* inside the picture profiles: every one keeps its own values, here they start like in a new camera (roughly). First number = line 347 of Sony's menu */
+static uint8_t deep[11][26]; static const uint8_t DEEP_MAX[26] = {15, 2, 14, 30, 1, 4, 2, 12, 10, 64, 14, 14, 1, 4, 4, 7, 7, 4, 12, 7, 14, 14, 14, 14, 14, 14};
+static void deep_start(void) { static const uint8_t G[11] = {0, 0, 1, 8, 8, 2, 3, 10, 11, 11, 14}, C[11] = {1, 1, 2, 5, 6, 3, 3, 8, 10, 9, 11}; memset(deep, 0, sizeof deep); for (int p = 0; p < 11; p++) { uint8_t *d = deep[p]; d[0] = G[p]; d[18] = C[p]; d[1] = d[6] = 1; d[5] = 4; d[7] = 8; d[14] = 2; d[15] = 7; } }
+static bool is_deep(int i) { return i >= 347 && i <= 372; }
+static int line_read(int i) { if (is_deep(i)) return cam_pp > 0 ? deep[cam_pp][i - 347] : -1; if (i == 345) return cam_pp > 0 ? cam_pp - 1 : 10; for (unsigned k = 0; k < sizeof LINE / sizeof *LINE; k++) if (LINE[k].item == i) { int p = set_read(LINE[k].id); return i == 40 && p == 11 ? 61 : p < 0 ? -1 : LINE[k].v[p]; } return -1; }
+static int line_no(int i, int v) { if (is_deep(i)) return cam_pp <= 0 || v > DEEP_MAX[i - 347]; bool with_pp = cam_pp > 0 && (i == 38 || i == 41 || i == 42); if (v < 0) return with_pp; if (i == 18 && cam_now.movie_mode) return v != 2 && v != 6; return with_pp && v != (i == 38 ? 2 : 0); }
+static int line_put(int i, int v) { if (v < 0 || line_no(i, v)) return -1; if (is_deep(i)) { deep[cam_pp][i - 347] = (uint8_t)v; return 1; } if (i == 345) return host_set_pp(v == 10 ? 0 : v + 1);
+    for (unsigned k = 0; k < sizeof LINE / sizeof *LINE; k++) if (LINE[k].item == i) for (int p = 0; LINE[k].v[p] >= 0; p++) if (LINE[k].v[p] == v) { (void)set_put(LINE[k].id, p); return 1; } return -1; }
+static const zvp_lines_way_t LINES = {line_read, line_no, line_put};
 /* somebody holds the camera: it is never quite still */
 float sinf(float); static bool tilt(int *r, int *p) { *r = (int)(26 * sinf((float)(vms % 1000000u) / 2300)); *p = (int)(13 * sinf((float)(vms % 1000000u) / 3700)); return true; }
-static void works(int yes) { all_work = yes; zvp_set_ops(yes ? &WORKS : &TODAY); zvp_level_set_source(yes ? tilt : NULL); }
+static void works(int yes) { all_work = yes; zvp_set_ops(yes ? &WORKS : NULL); zvp_level_set_source(yes ? tilt : NULL); }
 /* the drawing clock: 30 a second, 60 only while the plugin asks for it */
 static _Alignas(8) uint8_t sony_clock[0x500]; static uint64_t clock_us(void) { uint64_t v; memcpy(&v, sony_clock + 16, 8); return v; }
 static double frac; void zvp_runtime_ui_frame_tick(void); void load_prefs_and_apply(void);
@@ -138,8 +154,9 @@ OUT int demo_get(int w) {
     case 0: return rt->input.home_visible; case 1: return rt->input.menu_visible; case 2: return cam_exp; case 3: return cam_pp; case 4: return rt->craw.usb_stream_active ? mac_k : cam_wb.mode == 12 ? cam_wb.kelvin : 5200; case 5: return (int)rt->lut.active_sel;
     case 6: return rt->lut.active_sel ? rt->lut.adjust[rt->lut.active_sel].strength10 : 0; case 7: { uint32_t u = __atomic_load_n(&rt->input.home_away_until, __ATOMIC_ACQUIRE); return u != 0u && (int32_t)(u - (uint32_t)vms) > 0; }
     case 8: return zvp_home_dial_is_open(); case 9: return rt->input.lut_drawer_open; case 10: return cam_now.recording; case 11: return rt->craw.usb_stream_active; case 12: return cam_now.movie_mode; case 13: return zvp_ui_cam_is_open();
-    case 14: return rt->color_cal.active_bright; case 15: return rt->color_cal.monitor_lut; case 16: return rt->info_hide; case 17: return (int)cam_wb.mode; case 18: return all_work; case 19: return menu_presses; case 21: return rt->info_see; case 22: return lay_lit[1]; case 23: return !pc_off;
+    case 14: return rt->color_cal.active_bright; case 15: return rt->color_cal.monitor_lut; case 16: return rt->info_hide; case 17: return (int)cam_wb.mode; case 18: return all_work; case 19: return menu_presses; case 24: return fn_presses; case 25: return zvp_home_fn_is_open(); case 21: return rt->info_see; case 22: return lay_lit[1]; case 23: return !pc_off;
     case 30: case 31: case 32: case 33: return cam_ex[w - 30]; }
+    if (w >= 40 && w < 40 + ZVP_PP_N) return zvp_pp_read(w - 40);
     return -1;
 }
 OUT const char *demo_text(int k) { return k < 0 || k >= ZVP_EXP_KELVIN ? "" : zvp_exp_text((zvp_exp_t)k, cam_ex[k]); }
@@ -150,7 +167,7 @@ OUT void demo_set(int w, int v) {
     case 12: cam_now.movie_mode = v; break; case 20: mic_on = v; break; case 21: rt->temp_box_c10 = v; break; case 22: rt->temp_batt_c10 = v; break; case 23: cam_now.camera_menu = v; break; case 24: cam_now.playback = v; break; case 25: zvp_runtime_save_prefs(); break; }
 }
 OUT void demo_boot(void) {
-    zvp_sony_set_way(&NUMBERS); zvp_layers_set_way(&LAYERS); zvp_remote_set_way(&PC);
+    zvp_sony_set_way(&NUMBERS); zvp_layers_set_way(&LAYERS); zvp_remote_set_way(&PC); deep_start(); zvp_lines_set_way(&LINES);
     static const char *const N[] = {"Off", "Warm", "Cool", "Film", "Teal", "Fade", "Mono", "Night"};
     static const zvp_fbrk_platform_ops_t a; static const zvp_dexp_platform_ops_t b; static const zvp_pose_platform_ops_t c;
     rt = zvp_runtime_get(); vt[4] = (uintptr_t)f_rowb;

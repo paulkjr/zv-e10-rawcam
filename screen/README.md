@@ -2,7 +2,7 @@
 
 <p align="center"><b><a href="https://paulkjr.github.io/zv-e10-rawcam/demo/">▶ Try it in your browser</a></b><br>Touch it like a real camera, on a phone or a computer. Nothing to install.</p>
 
-<p align="center"><a href="https://paulkjr.github.io/zv-e10-rawcam/demo/"><img src="../docs/camera-screen.webp" width="620" alt="The new screen in the demo: a wheel for color temperature, shutter and ISO, the menu, guide lines, and only the picture"></a></p>
+<p align="center"><a href="https://paulkjr.github.io/zv-e10-rawcam/demo/"><img src="../docs/camera-screen.webp" width="620" alt="The new screen in the demo: a wheel for color temperature, shutter and ISO, the Fn page, the values inside a picture profile, the menu, guide lines, and only the picture"></a></p>
 <p align="center"><i>The real menu and wheel code of the plugin, running on a drawn camera. The picture and the numbers are made up here.</i></p>
 
 > **It runs on a real camera now: mine.** One ZV-E10, firmware **2.03**, since December 31, 2026. Nobody has tried it on a second one. It compares the camera's program first: if that is not exactly 2.03, the camera's own values and the PC Remote switch stay off.
@@ -22,10 +22,12 @@ It is still a change to your camera, and there is no full backup on firmware 2.0
 * **Its own main screen**, a few seconds after you switch the camera on: the menu words at the top, battery and temperature, one line of values, a sound meter. Sony's own signs go away while it is there (SYSTEM, "Sony's signs").
 * **A wheel.** Turn the ring on the back or the dial on top, and it comes in by itself. Or tap a value, or scroll on it with a finger. It stays 3 seconds after the last click of the ring.
 * **Shutter, f-stop, exposure, ISO and color temperature on that wheel.** It asks the camera for its values and sets them with the functions that Sony's own screen uses.
+* **Fn opens its own page** with 12 settings: picture profile, white balance, color temperature, ISO, exposure, metering, focus, focus area, face / eye and SteadyShot. Two of them, style and AF speed, only open Sony's page. Turn the ring to go through them, press OK, turn to change, press OK again. Fn goes back. The word SONY at the top opens Sony's own Fn page.
+* **Inside a picture profile.** In PROFILE pick PP8, for example, and press left or right: gamma, black level, knee, color mode, saturation, color phase, color depth, detail. 23 values on three pages, and every profile keeps its own.
 * **MENU opens the new menu**, the word **SONY** at the top opens Sony's. C1 opens the new menu too. You can change both in SYSTEM.
 * **PC Remote as a switch**, in SYSTEM. No search in Sony's menu. Pull the cable out to change it, the camera does not allow it otherwise.
 * **DISP** goes round like you know it: info, guide lines, only the picture. You choose what is on the screen.
-* **All the plugin's pages** in the new look, and a CAMERA page with 256 settings in one place. Most of Sony's settings only show you the way to Sony's menu for now.
+* **All the plugin's pages** in the new look, and a CAMERA page with 256 settings in one place. Most of Sony's settings only show you the way to Sony's menu for now. The ones on the Fn page can be changed right here.
 
 ## What works with and without RawCam
 
@@ -34,7 +36,8 @@ It is still a change to your camera, and there is no full backup on firmware 2.0
 | ISO, shutter, f-stop | **on the wheel** | **on the wheel**, RawCam shows them too |
 | Color temperature | **on the wheel** when white balance stands on a number | **on the wheel**, changes "Warmth" in RawCam |
 | Exposure value | on the wheel, where the camera allows it | no |
-| Mode, picture profile | on the wheel | locked, so nothing changes in a live by mistake |
+| Mode, picture profile | on the wheel | locked on the wheel, so nothing changes in a live by mistake. On the Fn page you can change the profile |
+| The values inside a picture profile | on the Fn page | on the Fn page, but **RAW does not use them**. They are for the camera's screen, HDMI and recordings |
 | Brightness of the screen, the camera's own look | on the wheel | on the wheel (RAW does not use the look) |
 | Battery | shown | shown |
 | Name of the LUT, lost pictures | no | shown |
@@ -53,6 +56,9 @@ SYSTEM, **Wi-Fi remote**. The camera goes into your Wi-Fi, or makes its own for 
 ## What I saw on my camera
 
 * **RAW at 60 together with the new screen:** 91,298 pictures in one piece, 0 lost.
+* **The wheel got about three times faster.** With RAW at 60 running, a fast turn moved one step every 127 ms. Now it is one step every 35 to 43 ms.
+* **Inside the profiles:** I read all ten. In PP5 I changed 11 of the 23 values and put them back. Each one took less than half a second. The other 12 were changed only on the pretend camera.
+* **A few names in there are not proven yet.** I know Sony's numbers, but for some of them not which word belongs to which number: BT.2020 and 709, the four kinds of HLG, Cine3 and Cine4, Wide and Narrow, High and Low. If the picture does not fit the word, look at Sony's own page.
 * **The camera restarts itself after off and on with the USB cable in.** In that case it woke up only halfway: black screen, no picture. I don't know why yet. The plugin notices it after 12 seconds and restarts the camera. It took about 33 seconds until it was back, and no battery had to come out. Tested one time.
 * After the camera's own sleep the new screen comes back by itself. Tested one time.
 * The body got up to 47 °C in my tests, with RAW at 60 most of a morning.
@@ -85,7 +91,7 @@ Installing it and going back works like for [the 60 fps change](../plugin#put-it
 
 ## The demo in the browser
 
-[The demo](https://paulkjr.github.io/zv-e10-rawcam/demo/) is the same menu and wheel code, built for the browser, with a pretend camera around it ([`demo/demo.c`](demo/demo.c)). Made up in it: the picture, the sound, the numbers, Sony's own pages. The Wi-Fi remote has its page there, but it needs the real camera. "Planned settings" also shows what nobody can read from the camera so far. It never talks to a camera and sends nothing anywhere.
+[The demo](https://paulkjr.github.io/zv-e10-rawcam/demo/) is the same menu and wheel code, built for the browser, with a pretend camera around it ([`demo/demo.c`](demo/demo.c)). Made up in it: the picture, the sound, the numbers, Sony's own pages. What a picture profile does to the picture is only rough there. The Wi-Fi remote has its page there, but it needs the real camera. "Planned settings" also shows what nobody can read from the camera so far. It never talks to a camera and sends nothing anywhere.
 
 Build it yourself on a Mac, after `./screen/build.sh`:
 
